@@ -4,13 +4,17 @@ import android.content.Context
 
 private const val DEFAULT_WEB_PASSWORD = "keP8OsYo_MbyuWMkbSuiDe8N"
 private const val LEGACY_WEB_PASSWORD = "admin"
+// Логін застосунку на MQTT-брокері (budynok-server/mosquitto, ACL: читає все, пише лише cmd).
+// Типовий пароль не в коді (репозиторій публічний): береться з local.properties
+// (homehub.mqttPassword) під час збірки; без нього - порожній, ввести в Налаштуваннях.
+private val DEFAULT_MQTT_PASSWORD: String = com.chapay.homehub.compose.BuildConfig.DEFAULT_MQTT_PASSWORD
 
 data class AppConfig(
-    val inverterBaseUrl: String = "http://192.168.1.2",
+    val inverterBaseUrl: String = "http://10.27.72.2",
     val inverterPassword: String = DEFAULT_WEB_PASSWORD,
-    val loadControllerBaseUrl: String = "http://192.168.1.3",
+    val loadControllerBaseUrl: String = "http://10.27.72.3",
     val loadControllerPassword: String = DEFAULT_WEB_PASSWORD,
-    val garageBaseUrl: String = "http://192.168.1.4",
+    val garageBaseUrl: String = "http://10.27.72.4",
     val garagePassword: String = DEFAULT_WEB_PASSWORD,
     // Sirio (частотник насоса, окрема прошивка ESP8266) - свій HTTP API без
     // пароля для статусу (лише розширені параметри/налаштування просять PIN -
@@ -44,6 +48,37 @@ data class AppConfig(
     val interfaceMode: String = "pro",
     // Фоновий сервіс (опитування + сповіщення), коли застосунок закритий.
     val backgroundServiceEnabled: Boolean = true,
+    // Вкладка "Роутер" v3: MikroTik (RouterOS 7) через REST API, окремий
+    // користувач з обмеженими правами (ROUTER_TAB_V3.md). HTTPS із закріпленим
+    // сертифікатом; HTTP - лише якщо www-ssl на роутері вимкнено.
+    val routerEnabled: Boolean = false,
+    val routerHost: String = "10.27.72.1",
+    val routerPort: Int = 8443,
+    val routerUser: String = "homehub",
+    val routerPassword: String = "",
+    val routerHttps: Boolean = true,
+    // MQTT v3: живий стан модулів і команди через брокер на MikroTik; без
+    // брокера застосунок працює по HTTP напряму, як раніше.
+    val mqttEnabled: Boolean = true,
+    val mqttHost: String = "10.27.72.1",
+    val mqttPort: Int = 1883,
+    val mqttUser: String = "app",
+    val mqttPassword: String = DEFAULT_MQTT_PASSWORD,
+    // v3.1: історію (графіки, хронологія, журнал, ворота) веде budynok-server на
+    // MikroTik (REST /m/<пристрій>/...). Сервер недоступний -> запит до модуля
+    // напряму (старі прошивки ще мають власну історію).
+    val historyServerEnabled: Boolean = true,
+    val historyServerUrl: String = "http://10.27.72.1:8080",
+    // Вкладки головного екрана: порядок і приховані (id через кому, див. MainTab).
+    val tabOrder: String = MainTab.encode(MainTab.DEFAULT_ORDER),
+    val hiddenTabs: String = "",
+    // Камери (міст cameras/imou_bridge.py): логін/пароль для RTSP-відео. Пароль
+    // спільний + окремі для камер (id -> пароль). Якщо задано go2rtc - відео
+    // береться з нього (rtsp://host:8554/camN), паролі камер тоді не потрібні.
+    val cameraUser: String = "admin",
+    val cameraPassword: String = "",
+    val cameraPasswords: Map<String, String> = emptyMap(),
+    val cameraGo2rtcBase: String = "",
 )
 
 object AppConfigStorage {
@@ -82,6 +117,34 @@ object AppConfigStorage {
     private const val K_N_SIRIO_MOTOR = "n_sirio_motor"
     private const val K_INTERFACE_MODE = "ui_mode"
     private const val K_BG_SERVICE_ENABLED = "bg_service_enabled"
+    private const val K_ROUTER_ENABLED = "router_enabled"
+    private const val K_ROUTER_HOST = "router_host"
+    private const val K_ROUTER_PORT = "router_port"
+    private const val K_ROUTER_USER = "router_user"
+    private const val K_ROUTER_PASS = "router_pass"
+    private const val K_ROUTER_HTTPS = "router_https"
+    private const val K_ROUTER_V3 = "router_v3_migrated"
+    private const val K_MQTT_ENABLED = "mqtt_enabled"
+    private const val K_MQTT_HOST = "mqtt_host"
+    private const val K_MQTT_PORT = "mqtt_port"
+    private const val K_MQTT_USER = "mqtt_user"
+    private const val K_MQTT_PASS = "mqtt_pass"
+    private const val K_HIST_SERVER_ENABLED = "hist_server_enabled"
+    private const val K_HIST_SERVER_URL = "hist_server_url"
+    private const val K_TAB_ORDER = "tab_order"
+    private const val K_HIDDEN_TABS = "hidden_tabs"
+    private const val K_CAM_USER = "cam_user"
+    private const val K_CAM_PASS = "cam_pass"
+    private const val K_CAM_PASSES = "cam_passes"
+    private const val K_CAM_GO2RTC = "cam_go2rtc"
+
+    private fun decodeMap(json: String?): Map<String, String> = runCatching {
+        val o = org.json.JSONObject(json ?: "{}")
+        o.keys().asSequence().associateWith { o.optString(it) }.filterValues { it.isNotEmpty() }
+    }.getOrDefault(emptyMap())
+
+    private fun encodeMap(m: Map<String, String>): String =
+        org.json.JSONObject().also { o -> m.filterValues { it.isNotEmpty() }.forEach { (k, v) -> o.put(k, v) } }.toString()
 
     private fun normalizePassword(value: String?): String {
         val trimmed = value?.trim()
@@ -98,12 +161,20 @@ object AppConfigStorage {
 
     fun load(context: Context): AppConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // v3: вкладка роутера переїхала з OpenWrt/SSH (192.168.1.1:22, root) на
+        // MikroTik/REST - старі значення одноразово скидаємо на нові типові.
+        if (!p.getBoolean(K_ROUTER_V3, false)) {
+            p.edit()
+                .remove(K_ROUTER_HOST).remove(K_ROUTER_PORT).remove(K_ROUTER_USER).remove(K_ROUTER_PASS)
+                .putBoolean(K_ROUTER_V3, true)
+                .apply()
+        }
         return AppConfig(
-            inverterBaseUrl = p.getString(K_INV_URL, "http://192.168.1.2") ?: "http://192.168.1.2",
+            inverterBaseUrl = p.getString(K_INV_URL, "http://10.27.72.2") ?: "http://10.27.72.2",
             inverterPassword = normalizePassword(p.getString(K_INV_PASS, DEFAULT_WEB_PASSWORD)),
-            loadControllerBaseUrl = p.getString(K_LOAD_URL, "http://192.168.1.3") ?: "http://192.168.1.3",
+            loadControllerBaseUrl = p.getString(K_LOAD_URL, "http://10.27.72.3") ?: "http://10.27.72.3",
             loadControllerPassword = normalizePassword(p.getString(K_LOAD_PASS, DEFAULT_WEB_PASSWORD)),
-            garageBaseUrl = p.getString(K_GARAGE_URL, "http://192.168.1.4") ?: "http://192.168.1.4",
+            garageBaseUrl = p.getString(K_GARAGE_URL, "http://10.27.72.4") ?: "http://10.27.72.4",
             garagePassword = normalizePassword(p.getString(K_GARAGE_PASS, DEFAULT_WEB_PASSWORD)),
             sirioBaseUrl = p.getString(K_SIRIO_URL, "http://192.168.4.1") ?: "http://192.168.4.1",
             sirioEnabled = p.getBoolean(K_SIRIO_ENABLED, false),
@@ -133,6 +204,25 @@ object AppConfigStorage {
             notifySirioMotor = p.getBoolean(K_N_SIRIO_MOTOR, true),
             interfaceMode = normalizeInterfaceMode(p.getString(K_INTERFACE_MODE, "pro")),
             backgroundServiceEnabled = p.getBoolean(K_BG_SERVICE_ENABLED, true),
+            routerEnabled = p.getBoolean(K_ROUTER_ENABLED, false),
+            routerHost = p.getString(K_ROUTER_HOST, "10.27.72.1") ?: "10.27.72.1",
+            routerPort = p.getInt(K_ROUTER_PORT, 8443).coerceIn(1, 65535),
+            routerUser = p.getString(K_ROUTER_USER, "homehub") ?: "homehub",
+            routerPassword = p.getString(K_ROUTER_PASS, "") ?: "",
+            routerHttps = p.getBoolean(K_ROUTER_HTTPS, true),
+            mqttEnabled = p.getBoolean(K_MQTT_ENABLED, true),
+            mqttHost = p.getString(K_MQTT_HOST, "10.27.72.1") ?: "10.27.72.1",
+            mqttPort = p.getInt(K_MQTT_PORT, 1883).coerceIn(1, 65535),
+            mqttUser = p.getString(K_MQTT_USER, "app") ?: "app",
+            mqttPassword = p.getString(K_MQTT_PASS, DEFAULT_MQTT_PASSWORD)?.ifBlank { DEFAULT_MQTT_PASSWORD } ?: DEFAULT_MQTT_PASSWORD,
+            historyServerEnabled = p.getBoolean(K_HIST_SERVER_ENABLED, true),
+            historyServerUrl = p.getString(K_HIST_SERVER_URL, "http://10.27.72.1:8080")?.ifBlank { "http://10.27.72.1:8080" } ?: "http://10.27.72.1:8080",
+            tabOrder = MainTab.encode(MainTab.order(p.getString(K_TAB_ORDER, "") ?: "")),
+            hiddenTabs = MainTab.encode(MainTab.hidden(p.getString(K_HIDDEN_TABS, "") ?: "")),
+            cameraUser = p.getString(K_CAM_USER, "admin")?.ifBlank { "admin" } ?: "admin",
+            cameraPassword = p.getString(K_CAM_PASS, "") ?: "",
+            cameraPasswords = decodeMap(p.getString(K_CAM_PASSES, "{}")),
+            cameraGo2rtcBase = p.getString(K_CAM_GO2RTC, "") ?: "",
         )
     }
 
@@ -173,6 +263,25 @@ object AppConfigStorage {
             .putBoolean(K_N_SIRIO_MOTOR, cfg.notifySirioMotor)
             .putString(K_INTERFACE_MODE, normalizeInterfaceMode(cfg.interfaceMode))
             .putBoolean(K_BG_SERVICE_ENABLED, cfg.backgroundServiceEnabled)
+            .putBoolean(K_ROUTER_ENABLED, cfg.routerEnabled)
+            .putString(K_ROUTER_HOST, cfg.routerHost.trim())
+            .putInt(K_ROUTER_PORT, cfg.routerPort.coerceIn(1, 65535))
+            .putString(K_ROUTER_USER, cfg.routerUser.trim())
+            .putString(K_ROUTER_PASS, cfg.routerPassword)
+            .putBoolean(K_ROUTER_HTTPS, cfg.routerHttps)
+            .putBoolean(K_MQTT_ENABLED, cfg.mqttEnabled)
+            .putString(K_MQTT_HOST, cfg.mqttHost.trim())
+            .putInt(K_MQTT_PORT, cfg.mqttPort.coerceIn(1, 65535))
+            .putString(K_MQTT_USER, cfg.mqttUser.trim())
+            .putString(K_MQTT_PASS, cfg.mqttPassword)
+            .putBoolean(K_HIST_SERVER_ENABLED, cfg.historyServerEnabled)
+            .putString(K_HIST_SERVER_URL, cfg.historyServerUrl.trim())
+            .putString(K_TAB_ORDER, MainTab.encode(MainTab.order(cfg.tabOrder)))
+            .putString(K_HIDDEN_TABS, MainTab.encode(MainTab.hidden(cfg.hiddenTabs)))
+            .putString(K_CAM_USER, cfg.cameraUser.trim())
+            .putString(K_CAM_PASS, cfg.cameraPassword)
+            .putString(K_CAM_PASSES, encodeMap(cfg.cameraPasswords))
+            .putString(K_CAM_GO2RTC, cfg.cameraGo2rtcBase.trim())
             .apply()
     }
 }

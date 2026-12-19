@@ -1,7 +1,6 @@
 package com.chapay.homehub.data
 
 import android.content.Context
-import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -12,15 +11,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.DatagramPacket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.MulticastSocket
-import java.net.SocketTimeoutException
-import java.nio.charset.StandardCharsets
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 class StatusRepository(
     private val context: Context? = null,
@@ -37,24 +29,12 @@ class StatusRepository(
         .build()
     private val appContext = context?.applicationContext
 
-    private val multicastCacheLock = Any()
-    private var cachedInverter: InverterStatus? = null
-    private var cachedLoadController: LoadControllerStatus? = null
-    private var cachedGarage: GarageStatus? = null
-    private var cachedInverterAtMs: Long = 0L
-    private var cachedLoadAtMs: Long = 0L
-    private var cachedGarageAtMs: Long = 0L
-    private val multicastStatusRequestLock = Any()
-    private var lastMulticastStatusRequestSeenAtMs: Long = 0L
-    private var lastMulticastStatusRequestSentAtMs: Long = 0L
     private val controllerTimeSyncLock = Any()
     private val controllerTimeSyncAtMs = mutableMapOf<String, Long>()
 
-    private val multicastGroupAddress = InetAddress.getByName(MULTICAST_GROUP)
-
     suspend fun fetchUnified(config: AppConfig): UnifiedStatus {
         return runCatching {
-            fetchUnifiedHybrid(config)
+            fetchUnifiedHttp(config)
         }.getOrElse {
             UnifiedStatus(updatedAtMs = System.currentTimeMillis())
         }
@@ -65,51 +45,10 @@ class StatusRepository(
         onPartialStatus: (moduleKey: String, status: UnifiedStatus) -> Unit,
     ): UnifiedStatus {
         return runCatching {
-            fetchUnifiedHybrid(config, onPartialStatus)
+            fetchUnifiedHttp(config, onPartialStatus)
         }.getOrElse {
             UnifiedStatus(updatedAtMs = System.currentTimeMillis())
         }
-    }
-
-    suspend fun requestMulticastRefresh(config: AppConfig): UnifiedStatus {
-        return runCatching {
-            fetchUnifiedFromMulticastDetailed(config, requestRefresh = true).status
-        }.getOrElse {
-            UnifiedStatus(updatedAtMs = System.currentTimeMillis())
-        }
-    }
-
-    private suspend fun fetchUnifiedHybrid(
-        config: AppConfig,
-        onPartialStatus: ((moduleKey: String, status: UnifiedStatus) -> Unit)? = null,
-    ): UnifiedStatus {
-        val multicastResult = runCatching {
-            fetchUnifiedFromMulticastDetailed(config, requestRefresh = true, onPartialStatus = onPartialStatus)
-        }.getOrElse {
-            MulticastFetchResult(
-                status = UnifiedStatus(updatedAtMs = System.currentTimeMillis()),
-                receivedModules = emptySet(),
-            )
-        }
-
-        val needInverter = config.inverterEnabled && multicastResult.status.inverter == null
-        val needLoad = config.loadControllerEnabled && multicastResult.status.loadController == null
-        val needGarage = config.garageEnabled && multicastResult.status.garage == null
-        if (!needInverter && !needLoad && !needGarage) {
-            return multicastResult.status
-        }
-
-        val onlyModules = mutableSetOf<String>()
-        if (needInverter) onlyModules += MODULE_INVERTER
-        if (needLoad) onlyModules += MODULE_LOAD
-        if (needGarage) onlyModules += MODULE_GARAGE
-
-        return fetchUnifiedHttp(
-            config = config,
-            onPartialStatus = onPartialStatus,
-            initialStatus = multicastResult.status,
-            onlyModules = onlyModules,
-        )
     }
 
     private suspend fun fetchUnifiedHttp(
@@ -194,7 +133,7 @@ class StatusRepository(
 
         val baseCandidates = linkedSetOf(
             normalizeBaseUrl(config.loadControllerBaseUrl),
-            "http://192.168.1.3",
+            "http://10.27.72.3",
         ).filter { it.isNotBlank() }
 
         val passCandidates = linkedSetOf(
@@ -238,7 +177,7 @@ class StatusRepository(
 
         val baseCandidates = linkedSetOf(
             normalizeBaseUrl(config.loadControllerBaseUrl),
-            "http://192.168.1.3",
+            "http://10.27.72.3",
         ).filter { it.isNotBlank() }
 
         val passCandidates = linkedSetOf(
@@ -440,298 +379,6 @@ class StatusRepository(
             put("date", requestedDate)
             put("items", items)
             put("count", items.length())
-        }
-    }
-
-    private fun fetchUnifiedFromMulticastDetailed(
-        config: AppConfig,
-        requestRefresh: Boolean = false,
-        onPartialStatus: ((moduleKey: String, status: UnifiedStatus) -> Unit)? = null,
-    ): MulticastFetchResult {
-        val pollResult = pollMulticastPackets(
-            windowMs = MULTICAST_LISTEN_WINDOW_MS,
-            sendStatusRequest = requestRefresh,
-            onPacketApplied = { moduleKey ->
-                onPartialStatus?.invoke(moduleKey, snapshotMulticastUnifiedStatus(config, fromMulticast = true))
-            },
-        )
-        return MulticastFetchResult(
-            status = snapshotMulticastUnifiedStatus(config, fromMulticast = pollResult.receivedAny),
-            receivedModules = pollResult.receivedModules,
-        )
-    }
-
-    private fun snapshotMulticastUnifiedStatus(config: AppConfig, fromMulticast: Boolean): UnifiedStatus {
-        val now = System.currentTimeMillis()
-        val inverter: InverterStatus?
-        val loadController: LoadControllerStatus?
-        val garage: GarageStatus?
-        val newestPacketAt: Long
-
-        synchronized(multicastCacheLock) {
-            inverter = if (config.inverterEnabled && now - cachedInverterAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedInverter
-            } else {
-                null
-            }
-            loadController = if (config.loadControllerEnabled && now - cachedLoadAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedLoadController
-            } else {
-                null
-            }
-            garage = if (config.garageEnabled && now - cachedGarageAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedGarage
-            } else {
-                null
-            }
-            newestPacketAt = maxOf(cachedInverterAtMs, cachedLoadAtMs, cachedGarageAtMs)
-        }
-
-        return UnifiedStatus(
-            inverter = inverter,
-            loadController = loadController,
-            garage = garage,
-            updatedAtMs = if (newestPacketAt > 0L) newestPacketAt else now,
-            fromMulticast = fromMulticast,
-        )
-    }
-
-    private fun pollMulticastPackets(
-        windowMs: Long,
-        sendStatusRequest: Boolean = false,
-        onPacketApplied: ((moduleKey: String) -> Unit)? = null,
-    ): MulticastPollResult {
-        var receivedPacket = false
-        val receivedModules = linkedSetOf<String>()
-        val multicastLock = runCatching {
-            val wifiManager = appContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            wifiManager?.createMulticastLock("my_home_multicast_lock")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
-
-        val socket = runCatching {
-            MulticastSocket(null).apply {
-                reuseAddress = true
-                soTimeout = MULTICAST_READ_TIMEOUT_MS
-                bind(InetSocketAddress(MULTICAST_PORT))
-                joinGroup(multicastGroupAddress)
-            }
-        }.getOrNull() ?: return MulticastPollResult(receivedAny = false, receivedModules = emptySet())
-
-        try {
-            val endAt = System.currentTimeMillis() + windowMs
-            val prelistenUntil = if (sendStatusRequest) {
-                minOf(endAt, System.currentTimeMillis() + MULTICAST_STATUS_REQUEST_PRELISTEN_MS)
-            } else {
-                0L
-            }
-            var requestSent = false
-            var requestSendAttempt = 0
-            var fallbackAttemptAtMs = 0L
-            val buffer = ByteArray(MULTICAST_MAX_PACKET_SIZE)
-            while (System.currentTimeMillis() < endAt) {
-                val now = System.currentTimeMillis()
-                if (sendStatusRequest && !requestSent) {
-                    val shouldTryInitialSend =
-                        requestSendAttempt == 0 &&
-                            now >= prelistenUntil &&
-                            !receivedPacket
-                    val shouldTryFallbackSend =
-                        requestSendAttempt == 1 &&
-                            fallbackAttemptAtMs > 0L &&
-                            now >= fallbackAttemptAtMs &&
-                            !receivedPacket
-
-                    if (shouldTryInitialSend || shouldTryFallbackSend) {
-                        requestSendAttempt += 1
-                        requestSent = maybeSendMulticastStatusRequest(socket)
-                        if (!requestSent && requestSendAttempt == 1) {
-                            fallbackAttemptAtMs = now + MULTICAST_STATUS_REQUEST_FALLBACK_MS
-                        }
-                    }
-                }
-
-                val packet = DatagramPacket(buffer, buffer.size)
-                try {
-                    socket.receive(packet)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Exception) {
-                    break
-                }
-
-                val payload = runCatching {
-                    String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8)
-                }.getOrNull() ?: continue
-
-                if (payload.trim() == MULTICAST_STATUS_REQUEST_PAYLOAD) {
-                    markMulticastStatusRequestSeen()
-                    continue
-                }
-
-                val json = runCatching { JSONObject(payload) }.getOrNull() ?: continue
-                if (isMulticastStatusRequestPacket(json)) {
-                    markMulticastStatusRequestSeen()
-                    continue
-                }
-                val moduleKey = applyMulticastPacket(json) ?: continue
-                receivedPacket = true
-                receivedModules += moduleKey
-                onPacketApplied?.invoke(moduleKey)
-            }
-        } finally {
-            runCatching { socket.leaveGroup(multicastGroupAddress) }
-            runCatching { socket.close() }
-            runCatching {
-                if (multicastLock?.isHeld == true) {
-                    multicastLock.release()
-                }
-            }
-        }
-
-        return MulticastPollResult(
-            receivedAny = receivedPacket,
-            receivedModules = receivedModules,
-        )
-    }
-
-    private fun maybeSendMulticastStatusRequest(socket: MulticastSocket): Boolean {
-        if (!shouldSendMulticastStatusRequestNow()) {
-            return false
-        }
-
-        val jitterMs = if (MULTICAST_STATUS_REQUEST_JITTER_MAX_MS > 0L) {
-            Random.nextLong(
-                MULTICAST_STATUS_REQUEST_JITTER_MIN_MS,
-                MULTICAST_STATUS_REQUEST_JITTER_MAX_MS + 1L,
-            )
-        } else {
-            0L
-        }
-        if (jitterMs > 0L) {
-            runCatching { Thread.sleep(jitterMs) }
-        }
-
-        if (!shouldSendMulticastStatusRequestNow()) {
-            return false
-        }
-
-        sendMulticastStatusRequest(socket)
-        markMulticastStatusRequestSent()
-        return true
-    }
-
-    private fun isMulticastStatusRequestPacket(json: JSONObject): Boolean {
-        val kind = json.optStringSafe("kind", "").lowercase()
-        return kind == MULTICAST_STATUS_REQUEST_KIND_V2
-    }
-
-    private fun shouldSendMulticastStatusRequestNow(nowMs: Long = System.currentTimeMillis()): Boolean {
-        synchronized(multicastStatusRequestLock) {
-            val lastActivityMs = maxOf(lastMulticastStatusRequestSeenAtMs, lastMulticastStatusRequestSentAtMs)
-            return nowMs - lastActivityMs >= MULTICAST_STATUS_REQUEST_SUPPRESS_MS
-        }
-    }
-
-    private fun markMulticastStatusRequestSeen(nowMs: Long = System.currentTimeMillis()) {
-        synchronized(multicastStatusRequestLock) {
-            if (nowMs > lastMulticastStatusRequestSeenAtMs) {
-                lastMulticastStatusRequestSeenAtMs = nowMs
-            }
-        }
-    }
-
-    private fun markMulticastStatusRequestSent(nowMs: Long = System.currentTimeMillis()) {
-        synchronized(multicastStatusRequestLock) {
-            if (nowMs > lastMulticastStatusRequestSentAtMs) {
-                lastMulticastStatusRequestSentAtMs = nowMs
-            }
-            if (nowMs > lastMulticastStatusRequestSeenAtMs) {
-                lastMulticastStatusRequestSeenAtMs = nowMs
-            }
-        }
-    }
-
-    private fun sendMulticastStatusRequest(socket: MulticastSocket) {
-        val calendar = Calendar.getInstance()
-        val year = calendar.get(Calendar.YEAR)
-        val month = (calendar.get(Calendar.MONTH) + 1).toString().padStart(2, '0')
-        val day = calendar.get(Calendar.DAY_OF_MONTH).toString().padStart(2, '0')
-        val hour = calendar.get(Calendar.HOUR_OF_DAY).toString().padStart(2, '0')
-        val minute = calendar.get(Calendar.MINUTE).toString().padStart(2, '0')
-        val second = calendar.get(Calendar.SECOND).toString().padStart(2, '0')
-        val payloadJson = JSONObject().apply {
-            put("kind", MULTICAST_STATUS_REQUEST_KIND_V2)
-            put("v", 2)
-            put("action", "status")
-            put("request_id", "android-${System.currentTimeMillis()}")
-            put("date", "$year-$month-$day")
-            put("time", "$hour:$minute:$second")
-        }.toString()
-        val payload = payloadJson.toByteArray(StandardCharsets.UTF_8)
-        runCatching {
-            val packet = DatagramPacket(payload, payload.size, multicastGroupAddress, MULTICAST_PORT)
-            socket.send(packet)
-        }
-    }
-
-    private fun applyMulticastPacket(json: JSONObject): String? {
-        val now = System.currentTimeMillis()
-        return when (detectModuleType(json)) {
-            MODULE_INVERTER -> {
-                val parsed = parseInverterStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedInverter = parsed
-                    cachedInverterAtMs = now
-                }
-                MODULE_INVERTER
-            }
-
-            MODULE_LOAD -> {
-                val parsed = parseLoadControllerStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedLoadController = parsed
-                    cachedLoadAtMs = now
-                }
-                MODULE_LOAD
-            }
-
-            MODULE_GARAGE -> {
-                val parsed = parseGarageStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedGarage = parsed
-                    cachedGarageAtMs = now
-                }
-                MODULE_GARAGE
-            }
-
-            else -> null
-        }
-    }
-
-    private fun detectModuleType(json: JSONObject): String {
-        val kind = json.optStringSafe("kind", "").lowercase()
-        if (kind == MULTICAST_STATUS_REQUEST_KIND_V2) {
-            return ""
-        }
-
-        val module = json.optStringSafe("module", "").lowercase()
-        if (module == MODULE_INVERTER || module == "invertor" || module == "invertor-bast") {
-            return MODULE_INVERTER
-        }
-        if (module == MODULE_LOAD || module == "load" || module == "loadcontroller") {
-            return MODULE_LOAD
-        }
-        if (module == MODULE_GARAGE) {
-            return MODULE_GARAGE
-        }
-
-        return when {
-            json.has("door_state") || json.has("door_reason") -> MODULE_GARAGE
-            json.has("pump_on") || json.has("boiler_lock") && json.has("pump_lock") -> MODULE_LOAD
-            else -> MODULE_INVERTER
         }
     }
 
@@ -1500,16 +1147,6 @@ private data class TextFetchResult(
         get() = httpCode == 401 || httpCode == 403
 }
 
-private data class MulticastPollResult(
-    val receivedAny: Boolean,
-    val receivedModules: Set<String>,
-)
-
-private data class MulticastFetchResult(
-    val status: UnifiedStatus,
-    val receivedModules: Set<String>,
-)
-
 private fun JSONObject.optStringSafe(key: String, fallback: String): String {
     val raw = opt(key)
     if (raw == null || raw == JSONObject.NULL) return fallback
@@ -1577,20 +1214,7 @@ private fun JSONObject.optStringSafeAny(fallback: String, vararg keys: String): 
 }
 
 private const val TIME_SYNC_BROWSER_PATH = "/api/time/syncbrowser"
-private const val MULTICAST_STATUS_REQUEST_KIND_V2 = "homehub_status_request"
 
-private const val MULTICAST_GROUP = "239.255.0.1"
-private const val MULTICAST_PORT = 5005
-private const val MULTICAST_STATUS_REQUEST_PAYLOAD = "HOMEHUB_STATUS_REQUEST_V1"
-private const val MULTICAST_LISTEN_WINDOW_MS = 2500L
-private const val MULTICAST_READ_TIMEOUT_MS = 300
-private const val MULTICAST_MAX_PACKET_SIZE = 4096
-private const val MULTICAST_CACHE_TTL_MS = 20_000L
-private const val MULTICAST_STATUS_REQUEST_PRELISTEN_MS = 350L
-private const val MULTICAST_STATUS_REQUEST_SUPPRESS_MS = 1_500L
-private const val MULTICAST_STATUS_REQUEST_FALLBACK_MS = 900L
-private const val MULTICAST_STATUS_REQUEST_JITTER_MIN_MS = 50L
-private const val MULTICAST_STATUS_REQUEST_JITTER_MAX_MS = 180L
 private const val CONTROLLER_REQUEST_STAGGER_MS = 2_000L
 private const val CONTROLLER_STATUS_TIMEOUT_MS = 2_000L
 private const val CONTROLLER_TIME_SYNC_THROTTLE_MS = 60_000L

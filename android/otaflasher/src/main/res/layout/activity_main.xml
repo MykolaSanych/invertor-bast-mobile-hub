@@ -52,7 +52,7 @@
         android:layout_height="wrap_content"
         android:layout_marginBottom="8dp"
         android:backgroundTint="#5B8DEF"
-        android:text="Тільки Інвертор (192.168.1.2)"
+        android:text="Тільки Інвертор (10.27.72.2)"
         android:textColor="#0D0F16" />
 
     <Button
@@ -61,7 +61,7 @@
         android:layout_height="wrap_content"
         android:layout_marginBottom="8dp"
         android:backgroundTint="#3FB6B0"
-        android:text="Тільки Контролер навантаження (192.168.1.3)"
+        android:text="Тільки Контролер навантаження (10.27.72.3)"
         android:textColor="#0D0F16" />
 
     <Button
@@ -70,8 +70,34 @@
         android:layout_height="wrap_content"
         android:layout_marginBottom="12dp"
         android:backgroundTint="#8B7FE8"
-        android:text="Тільки Гараж (192.168.1.4)"
+        android:text="Тільки Гараж (10.27.72.4)"
         android:textColor="#0D0F16" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginBottom="10dp"
+        android:background="#2A2E3C" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="6dp"
+        android:text="Роутер (OpenWRT, 192.168.1.1)"
+        android:textColor="#9BA3B4"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+    <Button
+        android:id="@+id/btnRouter"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp"
+        android:backgroundTint="#E0A34C"
+        android:padding="14dp"
+        android:text="Відкрити порти адміністрування (для ZeroTier)"
+        android:textColor="#0D0F16"
+        android:textStyle="bold" />
 
     <ProgressBar
         android:id="@+id/progressBar"

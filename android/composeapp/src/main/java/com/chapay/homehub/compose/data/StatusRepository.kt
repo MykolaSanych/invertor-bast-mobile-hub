@@ -1,7 +1,6 @@
 package com.chapay.homehub.compose.data
 
 import android.content.Context
-import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -14,15 +13,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.DatagramPacket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.MulticastSocket
-import java.net.SocketTimeoutException
-import java.nio.charset.StandardCharsets
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 class StatusRepository(
     private val context: Context? = null,
@@ -43,25 +35,61 @@ class StatusRepository(
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(90, TimeUnit.SECONDS)
         .build()
+    // budynok-server (історія v3.1): швидкий SQLite, тож короткий таймаут - щоб поза
+    // домом без Tailscale не чекати довго перед запасним запитом до модуля.
+    private val historyClient = client.newBuilder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+    @Volatile private var historyServerDownUntilMs = 0L
     private val appContext = context?.applicationContext
     private val chartCache = ChartCache(appContext)
 
-    private val multicastCacheLock = Any()
-    private var cachedInverter: InverterStatus? = null
-    private var cachedLoadController: LoadControllerStatus? = null
-    private var cachedGarage: GarageStatus? = null
-    private var cachedInverterAtMs: Long = 0L
-    private var cachedLoadAtMs: Long = 0L
-    private var cachedGarageAtMs: Long = 0L
-    private val multicastStatusRequestLock = Any()
-    private var lastMulticastStatusRequestSeenAtMs: Long = 0L
-    private var lastMulticastStatusRequestSentAtMs: Long = 0L
+    // ---- Історія з budynok-server: /m/<пристрій><шлях модуля>, ті самі формати ----
+
+    private fun historyServerUrl(config: AppConfig, device: String, path: String, query: Map<String, String>): HttpUrl? {
+        if (!config.historyServerEnabled) return null
+        if (System.currentTimeMillis() < historyServerDownUntilMs) return null
+        val base = normalizeBaseUrl(config.historyServerUrl)
+        if (base.isEmpty()) return null
+        return buildUrl(base, "/m/$device$path", query)
+    }
+
+    // Сервер не відповів зовсім (не 404) - 60 с не питаємо, одразу йдемо на модуль.
+    private fun markHistoryServer(httpCode: Int?) {
+        if (httpCode == null || httpCode <= 0) historyServerDownUntilMs = System.currentTimeMillis() + 60_000L
+    }
+
+    /** JSON історії із сервера; null - сервер вимкнено/недоступний або даних нема (404). */
+    private fun fetchServerHistoryJson(config: AppConfig, device: String, path: String, query: Map<String, String> = emptyMap()): JSONObject? {
+        val url = historyServerUrl(config, device, path, query) ?: return null
+        val res = fetchJsonResult(url, historyClient)
+        markHistoryServer(res.httpCode)
+        return res.json?.takeIf { !it.has("error") }
+    }
+
+    // Порожня відповідь сервера (немає подій/зразків) поступається модулю: до
+    // разового імпорту старі прошивки ще мають ці доби, а закрита доба кешується
+    // на телефоні назавжди. Модуль теж нічого не дав - тоді вже порожнє із сервера.
+    private inline fun serverFirst(server: JSONObject?, arrayKey: String, module: () -> JSONObject?): JSONObject? {
+        if (server != null && (server.optJSONArray(arrayKey)?.length() ?: 0) > 0) return server
+        return module() ?: server
+    }
+
+    private fun fetchServerHistoryText(config: AppConfig, device: String, path: String, query: Map<String, String> = emptyMap()): String? {
+        val url = historyServerUrl(config, device, path, query) ?: return null
+        val res = fetchTextResult(url, historyClient)
+        markHistoryServer(res.httpCode)
+        return res.text
+    }
+
     private val controllerTimeSyncLock = Any()
     private val controllerTimeSyncAtMs = mutableMapOf<String, Long>()
 
-    private val multicastGroupAddress = InetAddress.getByName(MULTICAST_GROUP)
-
     suspend fun fetchUnified(config: AppConfig): UnifiedStatus {
+        // v3: з'єднання з MQTT-брокером тримається, поки процес живий; без
+        // брокера (або з вимкненим MQTT) - чисте HTTP-опитування, як раніше.
+        MqttHub.ensure(config)
         return runCatching {
             fetchUnifiedParallel(config)
         }.getOrElse {
@@ -72,8 +100,7 @@ class StatusRepository(
     // Три модулі - це три окремі ESP32, тож опитуємо їх паралельно: час циклу
     // дорівнює найповільнішому модулю, а не сумі (раніше - послідовно з паузою
     // 2с між запитами, і при лагах ZeroTier цикл розтягувався на 10+ с).
-    // Multicast не слухаємо: жодна з прошивок його вже не шле, тож 2.5с
-    // очікування на кожен цикл були марними. Модуль, що не відповів, дає null у
+    // Модуль, що не відповів, дає null у
     // своєму полі - залишає такі поля "липкими" вже шар вище (ViewModel).
     private suspend fun fetchUnifiedParallel(config: AppConfig): UnifiedStatus = coroutineScope {
         val inverter = async { if (config.inverterEnabled) runCatching { fetchInverter(config) }.getOrNull() else null }
@@ -87,127 +114,14 @@ class StatusRepository(
         )
     }
 
-    suspend fun fetchUnifiedProgressive(
-        config: AppConfig,
-        onPartialStatus: (moduleKey: String, status: UnifiedStatus) -> Unit,
-    ): UnifiedStatus {
-        return runCatching {
-            fetchUnifiedHybrid(config, onPartialStatus)
-        }.getOrElse {
-            UnifiedStatus(updatedAtMs = System.currentTimeMillis())
-        }
-    }
-
-    suspend fun requestMulticastRefresh(config: AppConfig): UnifiedStatus {
-        return runCatching {
-            fetchUnifiedFromMulticastDetailed(config, requestRefresh = true).status
-        }.getOrElse {
-            UnifiedStatus(updatedAtMs = System.currentTimeMillis())
-        }
-    }
-
-    private suspend fun fetchUnifiedHybrid(
-        config: AppConfig,
-        onPartialStatus: ((moduleKey: String, status: UnifiedStatus) -> Unit)? = null,
-    ): UnifiedStatus {
-        val multicastResult = runCatching {
-            fetchUnifiedFromMulticastDetailed(config, requestRefresh = true, onPartialStatus = onPartialStatus)
-        }.getOrElse {
-            MulticastFetchResult(
-                status = UnifiedStatus(updatedAtMs = System.currentTimeMillis()),
-                receivedModules = emptySet(),
-            )
-        }
-
-        val needInverter = config.inverterEnabled && multicastResult.status.inverter == null
-        val needLoad = config.loadControllerEnabled && multicastResult.status.loadController == null
-        val needGarage = config.garageEnabled && multicastResult.status.garage == null
-        if (!needInverter && !needLoad && !needGarage) {
-            return multicastResult.status
-        }
-
-        val onlyModules = mutableSetOf<String>()
-        if (needInverter) onlyModules += MODULE_INVERTER
-        if (needLoad) onlyModules += MODULE_LOAD
-        if (needGarage) onlyModules += MODULE_GARAGE
-
-        return fetchUnifiedHttp(
-            config = config,
-            onPartialStatus = onPartialStatus,
-            initialStatus = multicastResult.status,
-            onlyModules = onlyModules,
-        )
-    }
-
-    private suspend fun fetchUnifiedHttp(
-        config: AppConfig,
-        onPartialStatus: ((moduleKey: String, status: UnifiedStatus) -> Unit)? = null,
-        initialStatus: UnifiedStatus? = null,
-        onlyModules: Set<String>? = null,
-    ): UnifiedStatus {
-        var inverter: InverterStatus? = initialStatus?.inverter
-        var loadController: LoadControllerStatus? = initialStatus?.loadController
-        var garage: GarageStatus? = initialStatus?.garage
-        var hasSentControllerRequest = false
-
-        fun snapshotStatus(): UnifiedStatus {
-            return UnifiedStatus(
-                inverter = inverter,
-                loadController = loadController,
-                garage = garage,
-                updatedAtMs = System.currentTimeMillis(),
-            )
-        }
-
-        fun markRequestSent() {
-            hasSentControllerRequest = true
-        }
-
-        suspend fun delayBeforeNextControllerRequest() {
-            if (hasSentControllerRequest) {
-                delay(CONTROLLER_REQUEST_STAGGER_MS)
-            }
-        }
-
-        if (shouldFetchModuleHttp(config.inverterEnabled, onlyModules, MODULE_INVERTER)) {
-            inverter = runCatching { fetchInverter(config) }.getOrNull()
-            if (inverter != null) {
-                onPartialStatus?.invoke(MODULE_INVERTER, snapshotStatus())
-            }
-            markRequestSent()
-        }
-
-        if (shouldFetchModuleHttp(config.loadControllerEnabled, onlyModules, MODULE_LOAD)) {
-            delayBeforeNextControllerRequest()
-            loadController = runCatching { fetchLoadController(config) }.getOrNull()
-            if (loadController != null) {
-                onPartialStatus?.invoke(MODULE_LOAD, snapshotStatus())
-            }
-            markRequestSent()
-        }
-
-        if (shouldFetchModuleHttp(config.garageEnabled, onlyModules, MODULE_GARAGE)) {
-            delayBeforeNextControllerRequest()
-            garage = runCatching { fetchGarage(config) }.getOrNull()
-            if (garage != null) {
-                onPartialStatus?.invoke(MODULE_GARAGE, snapshotStatus())
-            }
-        }
-
-        return snapshotStatus()
-    }
-
-    private fun shouldFetchModuleHttp(enabled: Boolean, onlyModules: Set<String>?, moduleKey: String): Boolean {
-        if (!enabled) return false
-        return onlyModules == null || moduleKey in onlyModules
-    }
-
     private fun fetchInverterAnalyticsJsonWithFallback(
         config: AppConfig,
         path: String,
         query: Map<String, String> = emptyMap(),
     ): JSONObject? {
         if (!config.inverterEnabled) return null
+
+        fetchServerHistoryJson(config, "inverter", path, query)?.let { return it }
 
         val inverterPayload = fetchJsonWithAuth(
             baseUrlRaw = config.inverterBaseUrl,
@@ -221,7 +135,7 @@ class StatusRepository(
 
         val baseCandidates = linkedSetOf(
             normalizeBaseUrl(config.loadControllerBaseUrl),
-            "http://192.168.1.3",
+            "http://10.27.72.3",
         ).filter { it.isNotBlank() }
 
         val passCandidates = linkedSetOf(
@@ -253,6 +167,8 @@ class StatusRepository(
     ): String? {
         if (!config.inverterEnabled) return null
 
+        fetchServerHistoryText(config, "inverter", path, query)?.takeIf { it.isNotBlank() }?.let { return it }
+
         val inverterPayload = fetchTextWithAuth(
             baseUrlRaw = config.inverterBaseUrl,
             password = config.inverterPassword,
@@ -265,7 +181,7 @@ class StatusRepository(
 
         val baseCandidates = linkedSetOf(
             normalizeBaseUrl(config.loadControllerBaseUrl),
-            "http://192.168.1.3",
+            "http://10.27.72.3",
         ).filter { it.isNotBlank() }
 
         val passCandidates = linkedSetOf(
@@ -385,14 +301,14 @@ class StatusRepository(
     // поточний період оновлюється не частіше ніж раз на 2 хв.
     suspend fun fetchInverterMonthly(config: AppConfig, month: String): JSONObject? = withContext(Dispatchers.IO) {
         cachedJson("monthly", config.inverterBaseUrl, month, PeriodKind.MONTH, currentTtlMs = CURRENT_PERIOD_TTL_MS) {
-            fetchInverterHeavyJson(config, "/api/monthly", mapOf("month" to month))
+            fetchInverterHistoryJson(config, "/api/monthly", mapOf("month" to month))
         }?.takeIf { it.optString("month") == month }
     }
 
     suspend fun fetchInverterYearly(config: AppConfig, year: Int): JSONObject? = withContext(Dispatchers.IO) {
         val safeYear = year.coerceIn(2000, 2099)
         cachedJson("yearly", config.inverterBaseUrl, safeYear.toString(), PeriodKind.YEAR, currentTtlMs = CURRENT_PERIOD_TTL_MS) {
-            fetchInverterHeavyJson(config, "/api/yearly", mapOf("year" to safeYear.toString()))
+            fetchInverterHistoryJson(config, "/api/yearly", mapOf("year" to safeYear.toString()))
         }?.takeIf { it.optInt("current_year", safeYear) == safeYear }
     }
 
@@ -600,8 +516,13 @@ class StatusRepository(
 
         if (config.inverterEnabled) {
             val scope = chartCache.scopeOf(config.inverterBaseUrl)
-            val datesRaw = fetchInverterHeavyText(config, "/api/dates")
-            val datesArr = datesRaw?.let { runCatching { JSONArray(it) }.getOrNull() }
+            // Список діб - із сервера (v3.1); тоді інвертору підтвердження не потрібне:
+            // прошивка v3.1 архіву не має, а стара хай чистить себе сама за місцем.
+            val serverDates = fetchServerHistoryText(config, "inverter", "/api/dates")
+                ?.let { runCatching { JSONArray(it) }.getOrNull() }
+            val fromServer = serverDates != null
+            val datesRaw = if (fromServer) null else fetchInverterHeavyText(config, "/api/dates")
+            val datesArr = serverDates ?: datesRaw?.let { runCatching { JSONArray(it) }.getOrNull() }
             if (datesArr == null) {
                 notes += "інвертор: список діб недоступний"
             } else {
@@ -624,7 +545,7 @@ class StatusRepository(
                     if (prefixComplete) lastComplete = date
                     if (fetched >= 40) break // не більше 40 запитів за прохід
                 }
-                if (lastComplete != null) {
+                if (lastComplete != null && !fromServer) {
                     val ok = postForm(
                         baseUrlRaw = config.inverterBaseUrl,
                         password = config.inverterPassword,
@@ -706,13 +627,20 @@ class StatusRepository(
             intOrNull("charger_priority"),
             outputPriorityAuto = json.optBooleanSafe("output_priority_auto"),
             outputPriorityAutoEtaSec = json.optNullableInt("output_priority_auto_eta_sec"),
+            // "qpiri"/"qflag" (за ?full=1, новіша прошивка) - уже без CRC; інакше "raw" з CRC у кінці
+            // (відріже decodeInverterConfig).
+            qpiriRaw = json.optString("qpiri", "").ifBlank { json.optString("raw", "") },
+            qflagRaw = if (json.has("qflag") && !json.isNull("qflag")) json.optString("qflag", "") else null,
         )
     }
 
-    /** Читає режим і пріоритети (інвертор сам опитує обладнання: 1-3 с). null - не відповів / стара прошивка. */
-    suspend fun fetchInverterSettings(config: AppConfig): InverterSettings? = withContext(Dispatchers.IO) {
+    /** Читає режим і пріоритети (інвертор сам опитує обладнання: 1-3 с). null - не відповів / стара прошивка.
+     * full=true - додатково просить QFLAG (перемикачі) для екрана всіх налаштувань; стара прошивка
+     * параметр ігнорує - тоді qflagRaw=null. */
+    suspend fun fetchInverterSettings(config: AppConfig, full: Boolean = false): InverterSettings? = withContext(Dispatchers.IO) {
         if (!config.inverterEnabled) return@withContext null
-        val json = fetchInverterHeavyJson(config, "/api/inverter/settings", emptyMap()) ?: return@withContext null
+        val query = if (full) mapOf("full" to "1") else emptyMap()
+        val json = fetchInverterHeavyJson(config, "/api/inverter/settings", query) ?: return@withContext null
         parseInverterSettings(json)
     }
 
@@ -757,7 +685,7 @@ class StatusRepository(
      * перезапуск модуля. Кожна точка несе АБСОЛЮТНИЙ час (epochSec).
      */
     suspend fun fetchInverterVoltageHistory(config: AppConfig): VoltageHistoryResult? = withContext(Dispatchers.IO) {
-        val json = fetchInverterHeavyJson(config, "/api/voltage_history", emptyMap()) ?: return@withContext null
+        val json = fetchInverterHistoryJson(config, "/api/voltage_history", emptyMap()) ?: return@withContext null
         parseVoltageHistory(json)
     }
 
@@ -824,6 +752,97 @@ class StatusRepository(
         }
     }
 
+    /**
+     * Записує ОДНЕ налаштування інвертора (команда PI30 з білого списку прошивки,
+     * POST /api/inverter/set). Успіх - перечитані налаштування (як GET ?full=1).
+     */
+    suspend fun setInverterSetting(config: AppConfig, cmd: String): InverterSetResult = withContext(Dispatchers.IO) {
+        if (!config.inverterEnabled) return@withContext InverterSetResult(false, null, "Інвертор вимкнено в налаштуваннях")
+        val baseUrl = normalizeBaseUrl(config.inverterBaseUrl)
+        val url = "$baseUrl/api/inverter/set".toHttpUrlOrNull()
+            ?: return@withContext InverterSetResult(false, null, "Невірна адреса інвертора")
+
+        fun once(): Pair<Int, JSONObject?>? = runCatching {
+            val form = FormBody.Builder().add("cmd", cmd)
+            val req = Request.Builder().url(url).post(form.build()).build()
+            slowClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string()
+                resp.code to body?.let { runCatching { JSONObject(it) }.getOrNull() }
+            }
+        }.getOrNull()
+
+        var result = once()
+        if (result == null || result.first == 401 || result.first == 403) {
+            authenticate(baseUrl, config.inverterPassword)
+            result = once()
+        }
+        val (code, json) = result
+            ?: return@withContext InverterSetResult(false, null, "Модуль інвертора не відповів", unconfirmed = true)
+        when {
+            code == 200 && json != null -> InverterSetResult(true, parseInverterSettings(json), null)
+            code == 429 -> InverterSetResult(false, null, "Занадто часто: між записами потрібно 5 с")
+            code == 404 -> InverterSetResult(false, null, "Прошивка модуля ще не вміє змінювати налаштування — онови прошивку")
+            code == 400 -> InverterSetResult(false, null, "Модуль не дозволив цю команду ($cmd)")
+            json != null && json.optString("error") == "NAK" ->
+                InverterSetResult(false, null, "Інвертор відхилив команду (NAK): значення поза його межами або не підтримується в цьому режимі")
+            json != null && json.optString("error") == "timeout" ->
+                InverterSetResult(false, null, "Інвертор не підтвердив команду вчасно", unconfirmed = true)
+            else -> InverterSetResult(false, null, "Помилка $code")
+        }
+    }
+
+    /** Журнал аварій/попереджень інвертора (/api/inverter/faults); null - прошивка не вміє / нема відповіді. */
+    suspend fun fetchInverterFaults(config: AppConfig): InverterFaultLog? = withContext(Dispatchers.IO) {
+        val json = fetchInverterHeavyJson(config, "/api/inverter/faults", emptyMap()) ?: return@withContext null
+        if (!json.has("log")) return@withContext null
+        val arr = json.optJSONArray("log")
+        val entries = buildList {
+            for (i in 0 until (arr?.length() ?: 0)) {
+                val e = arr?.optJSONArray(i) ?: continue
+                val kind = e.optString(1, "").firstOrNull() ?: continue
+                add(InverterFaultEntry(e.optString(0, "?"), kind, e.optString(2, "")))
+            }
+        }
+        InverterFaultLog(json.optString("fault", ""), json.optString("warn", ""), entries)
+    }
+
+    /** Очищає журнал аварій на модулі. */
+    suspend fun clearInverterFaults(config: AppConfig): Boolean = withContext(Dispatchers.IO) {
+        if (!config.inverterEnabled) return@withContext false
+        val baseUrl = normalizeBaseUrl(config.inverterBaseUrl)
+        val url = "$baseUrl/api/inverter/faults/clear".toHttpUrlOrNull() ?: return@withContext false
+        fun once(): Int? = runCatching {
+            slowClient.newCall(Request.Builder().url(url).post(FormBody.Builder().build()).build()).execute().use { it.code }
+        }.getOrNull()
+        var code = once()
+        if (code == null || code == 401 || code == 403) {
+            authenticate(baseUrl, config.inverterPassword)
+            code = once()
+        }
+        code == 200
+    }
+
+    /** Допустимі струми заряду від інвертора (QMCHGCR / QMUCHGCR); null - прошивка не вміє / нема відповіді. */
+    suspend fun fetchInverterChargeRanges(config: AppConfig): InverterChargeRanges? = withContext(Dispatchers.IO) {
+        val json = fetchInverterHeavyJson(config, "/api/inverter/ranges", emptyMap()) ?: return@withContext null
+        // Значення завжди 3-значні ("010 020 … 080"); до останнього може прилипнути байт CRC
+        // ("080L", "0805") - тож беремо рівно перші 3 цифри кожного поля.
+        fun nums(key: String): List<Int> = json.optString(key, "").removePrefix("(").trim().split(Regex("\\s+"))
+            .mapNotNull { tok -> tok.take(3).takeIf { it.length == 3 && it.all(Char::isDigit) }?.toInt() }
+            .filter { it in 1..300 }.distinct().sorted()
+        InverterChargeRanges(nums("chg"), nums("ac_chg"))
+    }
+
+    /**
+     * Діагностичний запит-читання до інвертора (GET /api/inverter/query?cmd=Q…; прошивка пускає
+     * лише команди на "Q"). Повертає відповідь без CRC або null (NAK/тайм-аут/стара прошивка).
+     */
+    suspend fun queryInverter(config: AppConfig, cmd: String): String? = withContext(Dispatchers.IO) {
+        val json = fetchInverterHeavyJson(config, "/api/inverter/query", mapOf("cmd" to cmd)) ?: return@withContext null
+        if (!json.optBoolean("ok", false)) return@withContext null
+        json.optString("response", "").takeIf { isGoodInverterResp(it) }
+    }
+
     /** (файлів, байтів) у кеші графіків. */
     fun chartCacheStats(): Pair<Int, Long> = chartCache.stats()
 
@@ -855,14 +874,43 @@ class StatusRepository(
             freqHz = json.optInt("freq"),
             volt = json.optInt("volt"),
             errorCounts = errorCounts,
+            flowLpm = if (json.has("flowLpm") && !json.isNull("flowLpm")) json.optDouble("flowLpm") else null,
+            waterL = if (json.has("waterL") && !json.isNull("waterL")) json.optDouble("waterL") else null,
         )
     }
 
     suspend fun fetchSirioStatus(config: AppConfig): SirioStatus? = withContext(Dispatchers.IO) {
         if (!config.sirioEnabled) return@withContext null
+        // Прошивка Sirio v2.1 публікує той самий JSON у budynok/sirio/state - без
+        // прямого HTTP до модуля (він може бути не в одній мережі з телефоном).
+        MqttHub.freshState(MqttHub.SIRIO)?.let { return@withContext parseSirioStatus(it) }
         val baseUrl = normalizeBaseUrl(config.sirioBaseUrl)
         val url = buildUrl(baseUrl, "/ajax/get-registers", mapOf("key" to "001")) ?: return@withContext null
         parseSirioStatus(fetchJsonResult(url, client).json ?: return@withContext null)
+    }
+
+    /** Насос за добу із сервера (/m/sirio/api/pump): час роботи, пуски, струм, енергія, аварії. */
+    suspend fun fetchPumpDay(config: AppConfig, date: String = ""): PumpDay? = withContext(Dispatchers.IO) {
+        val json = fetchServerHistoryJson(config, "sirio", "/api/pump",
+            if (date.isBlank()) emptyMap() else mapOf("date" to date)) ?: return@withContext null
+        val alarms = json.optJSONArray("alarms")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { a ->
+                    PumpAlarm(a.optString("time"), a.optInt("code"), a.optString("name"), a.optInt("count", 1))
+                }
+            }
+        } ?: emptyList()
+        PumpDay(
+            date = json.optString("date"),
+            runSec = json.optLong("run_s"),
+            starts = json.optInt("starts"),
+            energyWh = json.optDouble("energy_wh", 0.0),
+            ampAvg = json.optDouble("amp_avg", 0.0),
+            ampMax = json.optDouble("amp_max", 0.0),
+            voltUsed = json.optDouble("volt_used", 230.0),
+            alarms = alarms,
+            waterL = if (json.has("water_l") && !json.isNull("water_l")) json.optDouble("water_l") else null,
+        )
     }
 
     /** Пуск/стоп (toggle - та сама команда перемикає обидва боки, як і фізична кнопка). */
@@ -952,6 +1000,12 @@ class StatusRepository(
         return fetchTextResult(url, slowClient).text
     }
 
+    // Місяць/рік/напруги: спершу сервер (v3.1), потім старий шлях до інвертора.
+    private fun fetchInverterHistoryJson(config: AppConfig, path: String, query: Map<String, String>): JSONObject? {
+        if (!config.inverterEnabled) return null
+        return fetchServerHistoryJson(config, "inverter", path, query) ?: fetchInverterHeavyJson(config, path, query)
+    }
+
     private fun fetchInverterHeavyJson(config: AppConfig, path: String, query: Map<String, String>): JSONObject? {
         if (!config.inverterEnabled) return null
         val baseUrl = normalizeBaseUrl(config.inverterBaseUrl)
@@ -973,12 +1027,14 @@ class StatusRepository(
         if (!config.loadControllerEnabled) return@withContext null
         val requestedDate = date.trim().ifEmpty { todayIsoDate() }
         val load: suspend () -> JSONObject? = {
-            fetchJsonWithAuth(
-                baseUrlRaw = config.loadControllerBaseUrl,
-                password = config.loadControllerPassword,
-                path = "/api/history",
-                query = mapOf("date" to requestedDate),
-            )
+            serverFirst(fetchServerHistoryJson(config, "load", "/api/history", mapOf("date" to requestedDate)), "samples") {
+                fetchJsonWithAuth(
+                    baseUrlRaw = config.loadControllerBaseUrl,
+                    password = config.loadControllerPassword,
+                    path = "/api/history",
+                    query = mapOf("date" to requestedDate),
+                )
+            }
         }
         cachedJson("history", config.loadControllerBaseUrl, requestedDate, PeriodKind.DAY, currentTtlMs = 0L, load = load)
     }
@@ -989,12 +1045,15 @@ class StatusRepository(
         if (!config.loadControllerEnabled) return@withContext null
         val trimmedDate = date.trim()
         val load: suspend () -> JSONObject? = {
-            fetchJsonWithAuth(
-                baseUrlRaw = config.loadControllerBaseUrl,
-                password = config.loadControllerPassword,
-                path = "/api/timeline",
-                query = if (trimmedDate.isEmpty()) emptyMap() else mapOf("date" to trimmedDate),
-            )
+            val q = if (trimmedDate.isEmpty()) emptyMap() else mapOf("date" to trimmedDate)
+            serverFirst(fetchServerHistoryJson(config, "load", "/api/timeline", q), "e") {
+                fetchJsonWithAuth(
+                    baseUrlRaw = config.loadControllerBaseUrl,
+                    password = config.loadControllerPassword,
+                    path = "/api/timeline",
+                    query = q,
+                )
+            }
         }
         // load_controller тримає лише 30 діб подій - на телефоні закриті доби лишаються назавжди.
         if (trimmedDate.isEmpty()) load() else cachedJson("timeline", config.loadControllerBaseUrl, trimmedDate, PeriodKind.DAY, currentTtlMs = 0L, load = load)
@@ -1002,11 +1061,13 @@ class StatusRepository(
 
     suspend fun fetchGarageDoorHistory(config: AppConfig): JSONObject? = withContext(Dispatchers.IO) {
         if (!config.garageEnabled) return@withContext null
-        fetchJsonWithAuth(
-            baseUrlRaw = config.garageBaseUrl,
-            password = config.garagePassword,
-            path = "/api/doorhistory",
-        )
+        serverFirst(fetchServerHistoryJson(config, "garage", "/api/doorhistory"), "items") {
+            fetchJsonWithAuth(
+                baseUrlRaw = config.garageBaseUrl,
+                password = config.garagePassword,
+                path = "/api/doorhistory",
+            )
+        }
     }
 
     // Той самий формат/кеш, що й у load_controller (garage отримав файлову історію
@@ -1015,12 +1076,14 @@ class StatusRepository(
         if (!config.garageEnabled) return@withContext null
         val requestedDate = date.trim().ifEmpty { todayIsoDate() }
         val load: suspend () -> JSONObject? = {
-            fetchJsonWithAuth(
-                baseUrlRaw = config.garageBaseUrl,
-                password = config.garagePassword,
-                path = "/api/history",
-                query = mapOf("date" to requestedDate),
-            )
+            serverFirst(fetchServerHistoryJson(config, "garage", "/api/history", mapOf("date" to requestedDate)), "samples") {
+                fetchJsonWithAuth(
+                    baseUrlRaw = config.garageBaseUrl,
+                    password = config.garagePassword,
+                    path = "/api/history",
+                    query = mapOf("date" to requestedDate),
+                )
+            }
         }
         cachedJson("history", config.garageBaseUrl, requestedDate, PeriodKind.DAY, currentTtlMs = 0L, load = load)
     }
@@ -1076,12 +1139,14 @@ class StatusRepository(
         if (requestedDate.isEmpty()) return@withContext null
 
         val payload = cachedJson("log", config.loadControllerBaseUrl, requestedDate, PeriodKind.DAY, currentTtlMs = 0L) {
-            val raw = fetchTextWithAuth(
-                baseUrlRaw = config.loadControllerBaseUrl,
-                password = config.loadControllerPassword,
-                path = "/api/sd/file",
-                query = mapOf("name" to "log_$requestedDate.log"),
-            )
+            val q = mapOf("name" to "log_$requestedDate.log")
+            val raw = fetchServerHistoryText(config, "load", "/api/sd/file", q)
+                ?: fetchTextWithAuth(
+                    baseUrlRaw = config.loadControllerBaseUrl,
+                    password = config.loadControllerPassword,
+                    path = "/api/sd/file",
+                    query = q,
+                )
             raw?.let {
                 JSONObject().put(
                     "lines",
@@ -1093,316 +1158,26 @@ class StatusRepository(
         payload.optJSONArray("lines")?.let { arr -> List(arr.length()) { arr.optString(it) } }
     }
 
-    private fun fetchUnifiedFromMulticastDetailed(
-        config: AppConfig,
-        requestRefresh: Boolean = false,
-        onPartialStatus: ((moduleKey: String, status: UnifiedStatus) -> Unit)? = null,
-    ): MulticastFetchResult {
-        val pollResult = pollMulticastPackets(
-            windowMs = MULTICAST_LISTEN_WINDOW_MS,
-            sendStatusRequest = requestRefresh,
-            onPacketApplied = { moduleKey ->
-                onPartialStatus?.invoke(moduleKey, snapshotMulticastUnifiedStatus(config, fromMulticast = true))
-            },
-        )
-        return MulticastFetchResult(
-            status = snapshotMulticastUnifiedStatus(config, fromMulticast = pollResult.receivedAny),
-            receivedModules = pollResult.receivedModules,
-        )
-    }
-
-    private fun snapshotMulticastUnifiedStatus(config: AppConfig, fromMulticast: Boolean): UnifiedStatus {
-        val now = System.currentTimeMillis()
-        val inverter: InverterStatus?
-        val loadController: LoadControllerStatus?
-        val garage: GarageStatus?
-        val newestPacketAt: Long
-
-        synchronized(multicastCacheLock) {
-            inverter = if (config.inverterEnabled && now - cachedInverterAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedInverter
-            } else {
-                null
-            }
-            loadController = if (config.loadControllerEnabled && now - cachedLoadAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedLoadController
-            } else {
-                null
-            }
-            garage = if (config.garageEnabled && now - cachedGarageAtMs <= MULTICAST_CACHE_TTL_MS) {
-                cachedGarage
-            } else {
-                null
-            }
-            newestPacketAt = maxOf(cachedInverterAtMs, cachedLoadAtMs, cachedGarageAtMs)
-        }
-
-        return UnifiedStatus(
-            inverter = inverter,
-            loadController = loadController,
-            garage = garage,
-            updatedAtMs = if (newestPacketAt > 0L) newestPacketAt else now,
-            fromMulticast = fromMulticast,
-        )
-    }
-
-    private fun pollMulticastPackets(
-        windowMs: Long,
-        sendStatusRequest: Boolean = false,
-        onPacketApplied: ((moduleKey: String) -> Unit)? = null,
-    ): MulticastPollResult {
-        var receivedPacket = false
-        val receivedModules = linkedSetOf<String>()
-        val multicastLock = runCatching {
-            val wifiManager = appContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            wifiManager?.createMulticastLock("my_home_multicast_lock")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
-
-        val socket = runCatching {
-            MulticastSocket(null).apply {
-                reuseAddress = true
-                soTimeout = MULTICAST_READ_TIMEOUT_MS
-                bind(InetSocketAddress(MULTICAST_PORT))
-                joinGroup(multicastGroupAddress)
-            }
-        }.getOrNull() ?: return MulticastPollResult(receivedAny = false, receivedModules = emptySet())
-
-        try {
-            val endAt = System.currentTimeMillis() + windowMs
-            val prelistenUntil = if (sendStatusRequest) {
-                minOf(endAt, System.currentTimeMillis() + MULTICAST_STATUS_REQUEST_PRELISTEN_MS)
-            } else {
-                0L
-            }
-            var requestSent = false
-            var requestSendAttempt = 0
-            var fallbackAttemptAtMs = 0L
-            val buffer = ByteArray(MULTICAST_MAX_PACKET_SIZE)
-            while (System.currentTimeMillis() < endAt) {
-                val now = System.currentTimeMillis()
-                if (sendStatusRequest && !requestSent) {
-                    val shouldTryInitialSend =
-                        requestSendAttempt == 0 &&
-                            now >= prelistenUntil &&
-                            !receivedPacket
-                    val shouldTryFallbackSend =
-                        requestSendAttempt == 1 &&
-                            fallbackAttemptAtMs > 0L &&
-                            now >= fallbackAttemptAtMs &&
-                            !receivedPacket
-
-                    if (shouldTryInitialSend || shouldTryFallbackSend) {
-                        requestSendAttempt += 1
-                        requestSent = maybeSendMulticastStatusRequest(socket)
-                        if (!requestSent && requestSendAttempt == 1) {
-                            fallbackAttemptAtMs = now + MULTICAST_STATUS_REQUEST_FALLBACK_MS
-                        }
-                    }
-                }
-
-                val packet = DatagramPacket(buffer, buffer.size)
-                try {
-                    socket.receive(packet)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Exception) {
-                    break
-                }
-
-                val payload = runCatching {
-                    String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8)
-                }.getOrNull() ?: continue
-
-                if (payload.trim() == MULTICAST_STATUS_REQUEST_PAYLOAD) {
-                    markMulticastStatusRequestSeen()
-                    continue
-                }
-
-                val json = runCatching { JSONObject(payload) }.getOrNull() ?: continue
-                if (isMulticastStatusRequestPacket(json)) {
-                    markMulticastStatusRequestSeen()
-                    continue
-                }
-                val moduleKey = applyMulticastPacket(json) ?: continue
-                receivedPacket = true
-                receivedModules += moduleKey
-                onPacketApplied?.invoke(moduleKey)
-            }
-        } finally {
-            runCatching { socket.leaveGroup(multicastGroupAddress) }
-            runCatching { socket.close() }
-            runCatching {
-                if (multicastLock?.isHeld == true) {
-                    multicastLock.release()
-                }
-            }
-        }
-
-        return MulticastPollResult(
-            receivedAny = receivedPacket,
-            receivedModules = receivedModules,
-        )
-    }
-
-    private fun maybeSendMulticastStatusRequest(socket: MulticastSocket): Boolean {
-        if (!shouldSendMulticastStatusRequestNow()) {
-            return false
-        }
-
-        val jitterMs = if (MULTICAST_STATUS_REQUEST_JITTER_MAX_MS > 0L) {
-            Random.nextLong(
-                MULTICAST_STATUS_REQUEST_JITTER_MIN_MS,
-                MULTICAST_STATUS_REQUEST_JITTER_MAX_MS + 1L,
-            )
-        } else {
-            0L
-        }
-        if (jitterMs > 0L) {
-            runCatching { Thread.sleep(jitterMs) }
-        }
-
-        if (!shouldSendMulticastStatusRequestNow()) {
-            return false
-        }
-
-        sendMulticastStatusRequest(socket)
-        markMulticastStatusRequestSent()
-        return true
-    }
-
-    private fun isMulticastStatusRequestPacket(json: JSONObject): Boolean {
-        val kind = json.optStringSafe("kind", "").lowercase()
-        return kind == MULTICAST_STATUS_REQUEST_KIND_V2
-    }
-
-    private fun shouldSendMulticastStatusRequestNow(nowMs: Long = System.currentTimeMillis()): Boolean {
-        synchronized(multicastStatusRequestLock) {
-            val lastActivityMs = maxOf(lastMulticastStatusRequestSeenAtMs, lastMulticastStatusRequestSentAtMs)
-            return nowMs - lastActivityMs >= MULTICAST_STATUS_REQUEST_SUPPRESS_MS
-        }
-    }
-
-    private fun markMulticastStatusRequestSeen(nowMs: Long = System.currentTimeMillis()) {
-        synchronized(multicastStatusRequestLock) {
-            if (nowMs > lastMulticastStatusRequestSeenAtMs) {
-                lastMulticastStatusRequestSeenAtMs = nowMs
-            }
-        }
-    }
-
-    private fun markMulticastStatusRequestSent(nowMs: Long = System.currentTimeMillis()) {
-        synchronized(multicastStatusRequestLock) {
-            if (nowMs > lastMulticastStatusRequestSentAtMs) {
-                lastMulticastStatusRequestSentAtMs = nowMs
-            }
-            if (nowMs > lastMulticastStatusRequestSeenAtMs) {
-                lastMulticastStatusRequestSeenAtMs = nowMs
-            }
-        }
-    }
-
-    private fun sendMulticastStatusRequest(socket: MulticastSocket) {
-        val calendar = Calendar.getInstance()
-        val year = calendar.get(Calendar.YEAR)
-        val month = (calendar.get(Calendar.MONTH) + 1).toString().padStart(2, '0')
-        val day = calendar.get(Calendar.DAY_OF_MONTH).toString().padStart(2, '0')
-        val hour = calendar.get(Calendar.HOUR_OF_DAY).toString().padStart(2, '0')
-        val minute = calendar.get(Calendar.MINUTE).toString().padStart(2, '0')
-        val second = calendar.get(Calendar.SECOND).toString().padStart(2, '0')
-        val payloadJson = JSONObject().apply {
-            put("kind", MULTICAST_STATUS_REQUEST_KIND_V2)
-            put("v", 2)
-            put("action", "status")
-            put("request_id", "android-${System.currentTimeMillis()}")
-            put("date", "$year-$month-$day")
-            put("time", "$hour:$minute:$second")
-        }.toString()
-        val payload = payloadJson.toByteArray(StandardCharsets.UTF_8)
-        runCatching {
-            val packet = DatagramPacket(payload, payload.size, multicastGroupAddress, MULTICAST_PORT)
-            socket.send(packet)
-        }
-    }
-
-    private fun applyMulticastPacket(json: JSONObject): String? {
-        val now = System.currentTimeMillis()
-        return when (detectModuleType(json)) {
-            MODULE_INVERTER -> {
-                val parsed = parseInverterStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedInverter = parsed
-                    cachedInverterAtMs = now
-                }
-                MODULE_INVERTER
-            }
-
-            MODULE_LOAD -> {
-                val parsed = parseLoadControllerStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedLoadController = parsed
-                    cachedLoadAtMs = now
-                }
-                MODULE_LOAD
-            }
-
-            MODULE_GARAGE -> {
-                val parsed = parseGarageStatus(json, now)
-                synchronized(multicastCacheLock) {
-                    cachedGarage = parsed
-                    cachedGarageAtMs = now
-                }
-                MODULE_GARAGE
-            }
-
-            else -> null
-        }
-    }
-
-    private fun detectModuleType(json: JSONObject): String {
-        val kind = json.optStringSafe("kind", "").lowercase()
-        if (kind == MULTICAST_STATUS_REQUEST_KIND_V2) {
-            return ""
-        }
-
-        val module = json.optStringSafe("module", "").lowercase()
-        if (module == MODULE_INVERTER || module == "invertor" || module == "invertor-bast") {
-            return MODULE_INVERTER
-        }
-        if (module == MODULE_LOAD || module == "load" || module == "loadcontroller") {
-            return MODULE_LOAD
-        }
-        if (module == MODULE_GARAGE) {
-            return MODULE_GARAGE
-        }
-
-        return when {
-            json.has("door_state") || json.has("door_reason") -> MODULE_GARAGE
-            json.has("pump_on") || json.has("boiler_lock") && json.has("pump_lock") -> MODULE_LOAD
-            else -> MODULE_INVERTER
-        }
-    }
-
     suspend fun setInverterGridMode(config: AppConfig, mode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.inverterEnabled) return@withContext false
-        postMode(config.inverterBaseUrl, config.inverterPassword, "/api/mode", mode)
+        viaMqtt(MqttHub.INVERTER, "mode", mode) { postMode(config.inverterBaseUrl, config.inverterPassword, "/api/mode", mode) }
     }
 
     suspend fun setInverterLoadMode(config: AppConfig, mode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.inverterEnabled) return@withContext false
-        postMode(config.inverterBaseUrl, config.inverterPassword, "/api/loadmode", mode)
+        viaMqtt(MqttHub.INVERTER, "loadmode", mode) { postMode(config.inverterBaseUrl, config.inverterPassword, "/api/loadmode", mode) }
     }
 
     suspend fun setInverterLoadLock(config: AppConfig, lockMode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.inverterEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.inverterBaseUrl,
-            password = config.inverterPassword,
-            path = "/api/loadlock",
-            formPairs = listOf("lock" to lockMode.uppercase()),
-        )
+        viaMqtt(MqttHub.INVERTER, "loadlock", lockMode.uppercase()) {
+            postForm(
+                baseUrlRaw = config.inverterBaseUrl,
+                password = config.inverterPassword,
+                path = "/api/loadlock",
+                formPairs = listOf("lock" to lockMode.uppercase()),
+            )
+        }
     }
 
     suspend fun setInverterLoadLogic(
@@ -1426,17 +1201,19 @@ class StatusRepository(
 
     suspend fun setBoiler1Mode(config: AppConfig, mode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.loadControllerEnabled) return@withContext false
-        postMode(config.loadControllerBaseUrl, config.loadControllerPassword, "/api/mode", mode)
+        viaMqtt(MqttHub.LOAD, "mode", mode) { postMode(config.loadControllerBaseUrl, config.loadControllerPassword, "/api/mode", mode) }
     }
 
     suspend fun setBoiler1Lock(config: AppConfig, lockMode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.loadControllerEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.loadControllerBaseUrl,
-            password = config.loadControllerPassword,
-            path = "/api/boilerlock",
-            formPairs = listOf("lock" to lockMode.uppercase()),
-        )
+        viaMqtt(MqttHub.LOAD, "boilerlock", lockMode.uppercase()) {
+            postForm(
+                baseUrlRaw = config.loadControllerBaseUrl,
+                password = config.loadControllerPassword,
+                path = "/api/boilerlock",
+                formPairs = listOf("lock" to lockMode.uppercase()),
+            )
+        }
     }
 
     suspend fun setBoiler1Logic(
@@ -1481,17 +1258,19 @@ class StatusRepository(
 
     suspend fun setPumpMode(config: AppConfig, mode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.loadControllerEnabled) return@withContext false
-        postMode(config.loadControllerBaseUrl, config.loadControllerPassword, "/api/loadmode", mode)
+        viaMqtt(MqttHub.LOAD, "loadmode", mode) { postMode(config.loadControllerBaseUrl, config.loadControllerPassword, "/api/loadmode", mode) }
     }
 
     suspend fun setPumpLock(config: AppConfig, lockMode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.loadControllerEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.loadControllerBaseUrl,
-            password = config.loadControllerPassword,
-            path = "/api/pumplock",
-            formPairs = listOf("lock" to lockMode.uppercase()),
-        )
+        viaMqtt(MqttHub.LOAD, "pumplock", lockMode.uppercase()) {
+            postForm(
+                baseUrlRaw = config.loadControllerBaseUrl,
+                password = config.loadControllerPassword,
+                path = "/api/pumplock",
+                formPairs = listOf("lock" to lockMode.uppercase()),
+            )
+        }
     }
 
     suspend fun setPumpLogic(
@@ -1534,17 +1313,19 @@ class StatusRepository(
 
     suspend fun setBoiler2Mode(config: AppConfig, mode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.garageEnabled) return@withContext false
-        postMode(config.garageBaseUrl, config.garagePassword, "/api/mode", mode)
+        viaMqtt(MqttHub.GARAGE, "mode", mode) { postMode(config.garageBaseUrl, config.garagePassword, "/api/mode", mode) }
     }
 
     suspend fun setBoiler2Lock(config: AppConfig, lockMode: String): Boolean = withContext(Dispatchers.IO) {
         if (!config.garageEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.garageBaseUrl,
-            password = config.garagePassword,
-            path = "/api/boilerlock",
-            formPairs = listOf("lock" to lockMode.uppercase()),
-        )
+        viaMqtt(MqttHub.GARAGE, "boilerlock", lockMode.uppercase()) {
+            postForm(
+                baseUrlRaw = config.garageBaseUrl,
+                password = config.garagePassword,
+                path = "/api/boilerlock",
+                formPairs = listOf("lock" to lockMode.uppercase()),
+            )
+        }
     }
 
     suspend fun setBoiler2Logic(
@@ -1593,16 +1374,22 @@ class StatusRepository(
         reason: String = "mobile hub",
     ): Boolean = withContext(Dispatchers.IO) {
         if (!config.garageEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.garageBaseUrl,
-            password = config.garagePassword,
-            path = "/api/door",
-            formPairs = listOf(
-                "action" to "pulse",
-                "source" to source,
-                "reason" to reason,
-            ),
-        )
+        viaMqtt(
+            MqttHub.GARAGE, "door", null,
+            extra = mapOf("source" to source, "reason" to reason),
+            idempotent = false,
+        ) {
+            postForm(
+                baseUrlRaw = config.garageBaseUrl,
+                password = config.garagePassword,
+                path = "/api/door",
+                formPairs = listOf(
+                    "action" to "pulse",
+                    "source" to source,
+                    "reason" to reason,
+                ),
+            )
+        }
     }
 
     suspend fun toggleGarageLight(
@@ -1611,31 +1398,99 @@ class StatusRepository(
         reason: String = "mobile hub",
     ): Boolean = withContext(Dispatchers.IO) {
         if (!config.garageEnabled) return@withContext false
-        postForm(
-            baseUrlRaw = config.garageBaseUrl,
-            password = config.garagePassword,
-            path = "/api/light",
-            formPairs = listOf(
-                "state" to "TOGGLE",
-                "source" to source,
-                "reason" to reason,
-            ),
-        )
+        viaMqtt(
+            MqttHub.GARAGE, "light", "TOGGLE",
+            extra = mapOf("source" to source, "reason" to reason),
+            idempotent = false,
+        ) {
+            postForm(
+                baseUrlRaw = config.garageBaseUrl,
+                password = config.garagePassword,
+                path = "/api/light",
+                formPairs = listOf(
+                    "state" to "TOGGLE",
+                    "source" to source,
+                    "reason" to reason,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Команда через MQTT (cmd -> ack, 5с), інакше - по HTTP напряму.
+     * Брокер недоступний / модуль офлайн -> одразу HTTP. Ack з помилкою -> false.
+     * Немає ack за 5с: для ідемпотентних (режим/фіксація) - повтор по HTTP;
+     * для воріт/світла (імпульс/перемикання) - НІ, бо команда могла виконатись
+     * і повтор розвернув би ворота. Тоді false: користувач побачить стан і вирішить сам.
+     */
+    private suspend fun viaMqtt(
+        dev: String,
+        cmd: String,
+        value: String?,
+        extra: Map<String, String> = emptyMap(),
+        idempotent: Boolean = true,
+        http: () -> Boolean,
+    ): Boolean = when (val r = MqttHub.command(dev, cmd, value, extra)) {
+        is MqttHub.CommandOutcome.Ok -> true
+        is MqttHub.CommandOutcome.Failed -> false
+        is MqttHub.CommandOutcome.Timeout -> if (idempotent) http() else false
+        is MqttHub.CommandOutcome.NotConnected -> http()
     }
 
     private suspend fun fetchInverter(config: AppConfig): InverterStatus? = withContext(Dispatchers.IO) {
-        val json = fetchStatusJson(config.inverterBaseUrl, config.inverterPassword) ?: return@withContext null
+        val json = MqttHub.freshState(MqttHub.INVERTER)
+            ?: fetchStatusJson(config.inverterBaseUrl, config.inverterPassword)
+            ?: return@withContext null
         parseInverterStatus(json, System.currentTimeMillis())
     }
 
     private suspend fun fetchLoadController(config: AppConfig): LoadControllerStatus? = withContext(Dispatchers.IO) {
-        val json = fetchStatusJson(config.loadControllerBaseUrl, config.loadControllerPassword) ?: return@withContext null
-        parseLoadControllerStatus(json, System.currentTimeMillis())
+        val json = MqttHub.freshState(MqttHub.LOAD)
+            ?: fetchStatusJson(config.loadControllerBaseUrl, config.loadControllerPassword)
+            ?: return@withContext null
+        withSirioPump(parseLoadControllerStatus(json, System.currentTimeMillis()))
+    }
+
+    // Струм і потужність насоса - з частотника Sirio (його state через MQTT), а не з
+    // датчика струму load_controller: той міряє вхід частотника й "шумить". Sirio
+    // напругу ще не віддає (регістр не розкрито) - тоді потужність за 230 В
+    // (оцінка, як і на сервері). Немає свіжого стану Sirio - лишається вимір load.
+    private fun withSirioPump(load: LoadControllerStatus): LoadControllerStatus {
+        val s = MqttHub.freshState(MqttHub.SIRIO) ?: return load
+        if (!s.has("motorOn") || !s.has("amp")) return load
+        val motor = s.optInt("motorOn") == 1
+        val amp = if (motor) s.optInt("amp") / 10.0 else 0.0
+        val volt = s.optInt("volt").takeIf { it > 50 } ?: 230
+        return load.copy(pumpCurrent = amp, pumpPower = amp * volt)
     }
 
     private suspend fun fetchGarage(config: AppConfig): GarageStatus? = withContext(Dispatchers.IO) {
-        val json = fetchStatusJson(config.garageBaseUrl, config.garagePassword) ?: return@withContext null
+        val json = MqttHub.freshState(MqttHub.GARAGE)
+            ?: fetchStatusJson(config.garageBaseUrl, config.garagePassword)
+            ?: return@withContext null
         parseGarageStatus(json, System.currentTimeMillis())
+    }
+
+    // Розгортає весь JSON у плаский список ключ->рядок, у порядку прошивки;
+    // вкладені об'єкти (зараз лише load_logic) розгортаються на один рівень
+    // як "батько.дитина" - для таблиці повних даних на "Схемі".
+    private fun flattenJsonFields(json: JSONObject): List<Pair<String, String>> {
+        val result = mutableListOf<Pair<String, String>>()
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = json.get(key)
+            if (value is JSONObject) {
+                val nestedKeys = value.keys()
+                while (nestedKeys.hasNext()) {
+                    val nestedKey = nestedKeys.next()
+                    result.add("$key.$nestedKey" to value.get(nestedKey).toString())
+                }
+            } else {
+                result.add(key to (if (value == JSONObject.NULL) "—" else value.toString()))
+            }
+        }
+        return result
     }
 
     private fun parseInverterStatus(json: JSONObject, observedAtMs: Long): InverterStatus {
@@ -1698,6 +1553,19 @@ class StatusRepository(
             bmeExtTemp = bmeExtTemp,
             bmeExtHum = bmeExtHum,
             bmeExtPress = bmeExtPress,
+            raw = flattenJsonFields(json),
+            qpigsRaw = json.optString("inverter_raw", ""),
+            invMode = json.optString("inverter_mode", ""),
+            bmsLink = json.optString("bms_link", "").takeIf { it.isNotEmpty() }?.let { st ->
+                BmsLinkInfo(
+                    state = st,
+                    batType = json.optNullableInt("bms_bat_type"),
+                    socVoltAgo = json.optNullableDouble("bms_soc_volt_ago")?.toLong(),
+                    socBmsAgo = json.optNullableDouble("bms_soc_bms_ago")?.toLong(),
+                    flowAgo = json.optNullableDouble("bms_flow_ago")?.toLong(),
+                    blockedSec = json.optNullableDouble("bms_blocked_sec")?.toLong(),
+                )
+            },
         )
     }
 
@@ -2108,16 +1976,6 @@ private data class TextFetchResult(
         get() = httpCode == 401 || httpCode == 403
 }
 
-private data class MulticastPollResult(
-    val receivedAny: Boolean,
-    val receivedModules: Set<String>,
-)
-
-private data class MulticastFetchResult(
-    val status: UnifiedStatus,
-    val receivedModules: Set<String>,
-)
-
 private fun JSONObject.optStringSafe(key: String, fallback: String): String {
     val raw = opt(key)
     if (raw == null || raw == JSONObject.NULL) return fallback
@@ -2200,25 +2058,8 @@ private const val CURRENT_PERIOD_TTL_MS = 2 * 60_000L
 // Період "закритий", коли дані зняті не раніше ніж через пів години після його кінця.
 private const val CLOSED_PERIOD_GRACE_MS = 30 * 60_000L
 private const val TIME_SYNC_BROWSER_PATH = "/api/time/syncbrowser"
-private const val MULTICAST_STATUS_REQUEST_KIND_V2 = "homehub_status_request"
 
-private const val MULTICAST_GROUP = "239.255.0.1"
-private const val MULTICAST_PORT = 5005
-private const val MULTICAST_STATUS_REQUEST_PAYLOAD = "HOMEHUB_STATUS_REQUEST_V1"
-private const val MULTICAST_LISTEN_WINDOW_MS = 2500L
-private const val MULTICAST_READ_TIMEOUT_MS = 300
-private const val MULTICAST_MAX_PACKET_SIZE = 4096
-private const val MULTICAST_CACHE_TTL_MS = 20_000L
-private const val MULTICAST_STATUS_REQUEST_PRELISTEN_MS = 350L
-private const val MULTICAST_STATUS_REQUEST_SUPPRESS_MS = 1_500L
-private const val MULTICAST_STATUS_REQUEST_FALLBACK_MS = 900L
-private const val MULTICAST_STATUS_REQUEST_JITTER_MIN_MS = 50L
-private const val MULTICAST_STATUS_REQUEST_JITTER_MAX_MS = 180L
-private const val CONTROLLER_REQUEST_STAGGER_MS = 2_000L
 // 5с: при лагах ZeroTier (втрата пакетів + повтор TCP) 2с було замало, і модулі "блимали".
 private const val CONTROLLER_STATUS_TIMEOUT_MS = 5_000L
 private const val CONTROLLER_TIME_SYNC_THROTTLE_MS = 60_000L
 
-private const val MODULE_INVERTER = "inverter"
-private const val MODULE_LOAD = "load_controller"
-private const val MODULE_GARAGE = "garage"

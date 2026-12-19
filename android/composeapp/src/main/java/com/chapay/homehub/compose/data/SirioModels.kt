@@ -25,21 +25,43 @@ data class SirioStatus(
     val hPowerOn: Int,
     val hPowerRunning: Int,
     val nrStarts: Int,
-    // Наразі ЗАВЖДИ 0 - прошивка sirio_esp32 ще не підв'язала ці регістри
-    // (TODO у firmware/src/main.cpp). Поля лишені тут, щоб оцінка витрати й
-    // показники панелі самі "запрацювали", коли прошивку доповнять, без змін
-    // на боці застосунку.
+    // Реальні значення з прошивки sirio_esp32 v2.3+ (раніше - завжди 0).
     val press10: Int,
     val freqHz: Int,
     val volt: Int,
     // e0..e13 - лічильники аварій за кодом (індекс = код E).
     val errorCounts: Map<Int, Int>,
+    // Витрата води зараз, л/хв, і лічильник літрів від старту модуля
+    // (прошивка v2.4+; старіша - null, тоді витрата оцінюється по кривій).
+    val flowLpm: Double? = null,
+    val waterL: Double? = null,
 ) {
     val setPointPressBar: Double get() = setPointPress10 / 10.0
     val ampA: Double get() = amp10 / 10.0
     val ampMaxA: Double get() = ampMax10 / 10.0
     val pressBar: Double get() = press10 / 10.0
 }
+
+/** Аварія насоса за добу (сервер: лічильник E-коду зріс). */
+data class PumpAlarm(val time: String, val code: Int, val name: String, val count: Int)
+
+/**
+ * Насос за добу з budynok-server (/m/sirio/api/pump). Час роботи й пуски - з
+ * хронології (події "мотор запустився/зупинився" від Sirio), енергія - оцінка
+ * напруга x струм (поки Sirio не віддає напругу - [voltUsed], типово 230 В).
+ */
+data class PumpDay(
+    val date: String,
+    val runSec: Long,
+    val starts: Int,
+    val energyWh: Double,
+    val ampAvg: Double,
+    val ampMax: Double,
+    val voltUsed: Double,
+    val alarms: List<PumpAlarm>,
+    // Вода за добу, л (сервер рахує з лічильника Sirio v2.4+; старий сервер - null).
+    val waterL: Double? = null,
+)
 
 /**
  * Паспортна крива Q-H насоса (вкладка "Насос") - для наближеної оцінки

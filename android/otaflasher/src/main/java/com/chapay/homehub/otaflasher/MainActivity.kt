@@ -36,9 +36,9 @@ class MainActivity : AppCompatActivity() {
 
     // Ті самі custom_ota_ip/custom_ota_auth, що й у platformio.ini кожного
     // пристрою.
-    private val inverter = OtaTarget("Інвертор", "192.168.1.2", "npQ6bMcAzMbVayDrKTzXyzh9", "invertor_firmware.bin")
-    private val loadController = OtaTarget("Контролер навантаження", "192.168.1.3", "npQ6bMcAzMbVayDrKTzXyzh9", "load_controller_firmware.bin")
-    private val garage = OtaTarget("Гараж", "192.168.1.4", "npQ6bMcAzMbVayDrKTzXyzh9", "garage_firmware.bin")
+    private val inverter = OtaTarget("Інвертор", "10.27.72.2", "npQ6bMcAzMbVayDrKTzXyzh9", "invertor_firmware.bin")
+    private val loadController = OtaTarget("Контролер навантаження", "10.27.72.3", "npQ6bMcAzMbVayDrKTzXyzh9", "load_controller_firmware.bin")
+    private val garage = OtaTarget("Гараж", "10.27.72.4", "npQ6bMcAzMbVayDrKTzXyzh9", "garage_firmware.bin")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,7 +53,8 @@ class MainActivity : AppCompatActivity() {
         val btnInverter = findViewById<Button>(R.id.btnInverter)
         val btnLoad = findViewById<Button>(R.id.btnLoad)
         val btnGarage = findViewById<Button>(R.id.btnGarage)
-        buttons = listOf(btnAll, btnInverter, btnLoad, btnGarage)
+        val btnRouter = findViewById<Button>(R.id.btnRouter)
+        buttons = listOf(btnAll, btnInverter, btnLoad, btnGarage, btnRouter)
 
         // "Все": спершу другорядні модулі, інвертор - останнім, щоб перезапуск
         // головного вузла не обривав заливку решти.
@@ -61,6 +62,10 @@ class MainActivity : AppCompatActivity() {
         btnInverter.setOnClickListener { startFlash(listOf(inverter)) }
         btnLoad.setOnClickListener { startFlash(listOf(loadController)) }
         btnGarage.setOnClickListener { startFlash(listOf(garage)) }
+        // Роутер: короткий тап - відкрити адмін-порти для ZeroTier;
+        // довгий тап - відкотити (прибрати відкриті правила).
+        btnRouter.setOnClickListener { runRouterTask(revert = false) }
+        btnRouter.setOnLongClickListener { runRouterTask(revert = true); true }
 
         updateWifiStatus()
     }
@@ -74,8 +79,8 @@ class MainActivity : AppCompatActivity() {
         val ip = currentWifiIp()
         wifiStatusText.text = when {
             ip == null -> "Wi-Fi не підключено. Підключись до тієї ж мережі, що й пристрої."
-            ip.startsWith("192.168.1.") -> "Wi-Fi OK: телефон у мережі 192.168.1.x (адреса: $ip)"
-            else -> "УВАГА: телефон у мережі $ip, а пристрої - у 192.168.1.x. Заливка, ймовірно, не спрацює."
+            ip.startsWith("10.27.72.") -> "Wi-Fi OK: телефон у мережі 10.27.72.x (адреса: $ip)"
+            else -> "УВАГА: телефон у мережі $ip, а пристрої - у 10.27.72.x. Заливка, ймовірно, не спрацює."
         }
     }
 
@@ -159,6 +164,44 @@ class MainActivity : AppCompatActivity() {
                 summary.forEach { appendLog(it) }
             }
             runCatching { wifiLock?.release() }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            isFlashing = false
+            setButtonsEnabled(true)
+        }
+    }
+
+    private fun runRouterTask(revert: Boolean) {
+        if (isFlashing) return
+        isFlashing = true
+        setButtonsEnabled(false)
+        logText.text = ""
+        progressBar.visibility = View.VISIBLE
+        progressBar.isIndeterminate = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val ip = currentWifiIp()
+        if (ip == null || !ip.startsWith("192.168.1.")) {
+            appendLog("УВАГА: телефон не у мережі 192.168.1.x (адреса: ${ip ?: "немає"}).")
+            appendLog("SSH до роутера ${RouterAdmin.HOST} можливий лише з домашньої LAN.")
+        }
+        appendLog(
+            if (revert) "=== РОУТЕР: прибрати відкриті порти (відкат) ==="
+            else "=== РОУТЕР: відкрити порти адміністрування для ZeroTier ==="
+        )
+
+        lifecycleScope.launch {
+            val result =
+                if (revert) RouterAdmin.revertAdminPorts { msg -> runOnUiThread { appendLog(msg) } }
+                else RouterAdmin.openAdminPorts { msg -> runOnUiThread { appendLog(msg) } }
+            when (result) {
+                is RouterAdmin.Result.Success -> appendLog(
+                    if (revert) "ГОТОВО: доступ з ZeroTier закрито."
+                    else "ГОТОВО: порти відкрито. Спробуй зайти на http://${RouterAdmin.HOST} через ZeroTier."
+                )
+                is RouterAdmin.Result.Failure -> appendLog("ПОМИЛКА: ${result.message}")
+            }
+            progressBar.isIndeterminate = false
+            progressBar.visibility = View.INVISIBLE
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             isFlashing = false
             setButtonsEnabled(true)

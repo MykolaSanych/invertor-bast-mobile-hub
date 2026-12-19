@@ -176,23 +176,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        @JavascriptInterface
-        fun requestMulticastRefresh(requestId: String) {
-            lifecycleScope.launch {
-                val cfg = AppConfigStorage.load(this@MainActivity)
-                runCatching { repository.requestMulticastRefresh(cfg) }
-                    .onSuccess { status ->
-                        StatusChangeProcessor.process(
-                            context = this@MainActivity,
-                            status = status,
-                            config = cfg,
-                            emitNotifications = false,
-                        )
-                        sendStatus(requestId, status)
-                    }
-                    .onFailure { err -> sendStatusError(requestId, err.message ?: "Refresh failed") }
-            }
-        }
 
         @JavascriptInterface
         fun fetchInverterDaily(date: String, requestId: String) {
@@ -711,7 +694,6 @@ private fun configToJson(cfg: AppConfig): JSONObject = JSONObject().apply {
 private fun UnifiedStatus.toJson(): JSONObject = JSONObject().apply {
     put("schemaVersion", 2)
     put("updatedAtMs", updatedAtMs)
-    put("fromMulticast", fromMulticast)
     put("capabilities", buildHubCapabilitiesJson(this@toJson))
     put("inverter", inverter?.toJson() ?: JSONObject.NULL)
     put("loadController", loadController?.toJson() ?: JSONObject.NULL)

@@ -42,4 +42,6 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // SSH-клієнт (підтримуваний форк JSch) - для відкриття адмін-портів роутера.
+    implementation("com.github.mwiede:jsch:0.2.21")
 }

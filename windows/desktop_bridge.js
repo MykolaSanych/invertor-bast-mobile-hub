@@ -131,10 +131,6 @@
       requestStatus("/bridge/status", requestId);
     },
 
-    requestMulticastRefresh(requestId) {
-      requestStatus("/bridge/status?refresh=1", requestId);
-    },
-
     fetchInverterDaily(date, requestId) {
       requestData(`/bridge/inverter/daily?date=${encodeURIComponent(date || "")}`, requestId);
     },

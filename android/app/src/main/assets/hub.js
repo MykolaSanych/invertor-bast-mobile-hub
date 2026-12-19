@@ -1,9 +1,9 @@
 const DEFAULT_CONFIG = {
-  inverterBaseUrl: "http://192.168.1.2",
+  inverterBaseUrl: "http://10.27.72.2",
   inverterPassword: "keP8OsYo_MbyuWMkbSuiDe8N",
-  loadControllerBaseUrl: "http://192.168.1.3",
+  loadControllerBaseUrl: "http://10.27.72.3",
   loadControllerPassword: "keP8OsYo_MbyuWMkbSuiDe8N",
-  garageBaseUrl: "http://192.168.1.4",
+  garageBaseUrl: "http://10.27.72.4",
   garagePassword: "keP8OsYo_MbyuWMkbSuiDe8N",
   pollIntervalSec: 5,
   inverterEnabled: true,
@@ -5303,26 +5303,6 @@ async function requestStatus() {
     showToast(`помилка статусу: ${error.message}`);
   } finally {
     state.statusRequestInFlight = false;
-  }
-}
-
-async function requestMulticastRefreshNow() {
-  if (!hasBridge()) {
-    showToast("міст недоступний");
-    return;
-  }
-
-  const btn = document.getElementById("multicastRefreshBtn");
-  if (btn) btn.disabled = true;
-  try {
-    await bridgeRequest("status", (requestId) => {
-      window.AndroidHub.requestMulticastRefresh(requestId);
-    });
-    showToast("оновлення запитано");
-  } catch (error) {
-    showToast(`не вдалося оновити: ${error.message}`);
-  } finally {
-    if (btn) btn.disabled = false;
   }
 }
 

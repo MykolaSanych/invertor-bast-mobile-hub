@@ -6,11 +6,11 @@ private const val DEFAULT_WEB_PASSWORD = "keP8OsYo_MbyuWMkbSuiDe8N"
 private const val LEGACY_WEB_PASSWORD = "admin"
 
 data class AppConfig(
-    val inverterBaseUrl: String = "http://192.168.1.2",
+    val inverterBaseUrl: String = "http://10.27.72.2",
     val inverterPassword: String = DEFAULT_WEB_PASSWORD,
-    val loadControllerBaseUrl: String = "http://192.168.1.3",
+    val loadControllerBaseUrl: String = "http://10.27.72.3",
     val loadControllerPassword: String = DEFAULT_WEB_PASSWORD,
-    val garageBaseUrl: String = "http://192.168.1.4",
+    val garageBaseUrl: String = "http://10.27.72.4",
     val garagePassword: String = DEFAULT_WEB_PASSWORD,
     val pollIntervalSec: Int = 5,
     val inverterEnabled: Boolean = true,
@@ -83,11 +83,11 @@ object AppConfigStorage {
     fun load(context: Context): AppConfig {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return AppConfig(
-            inverterBaseUrl = p.getString(K_INV_URL, "http://192.168.1.2") ?: "http://192.168.1.2",
+            inverterBaseUrl = p.getString(K_INV_URL, "http://10.27.72.2") ?: "http://10.27.72.2",
             inverterPassword = normalizePassword(p.getString(K_INV_PASS, DEFAULT_WEB_PASSWORD)),
-            loadControllerBaseUrl = p.getString(K_LOAD_URL, "http://192.168.1.3") ?: "http://192.168.1.3",
+            loadControllerBaseUrl = p.getString(K_LOAD_URL, "http://10.27.72.3") ?: "http://10.27.72.3",
             loadControllerPassword = normalizePassword(p.getString(K_LOAD_PASS, DEFAULT_WEB_PASSWORD)),
-            garageBaseUrl = p.getString(K_GARAGE_URL, "http://192.168.1.4") ?: "http://192.168.1.4",
+            garageBaseUrl = p.getString(K_GARAGE_URL, "http://10.27.72.4") ?: "http://10.27.72.4",
             garagePassword = normalizePassword(p.getString(K_GARAGE_PASS, DEFAULT_WEB_PASSWORD)),
             pollIntervalSec = p.getInt(K_POLL_SEC, 5).coerceIn(2, 60),
             inverterEnabled = p.getBoolean(K_INV_ENABLED, true),

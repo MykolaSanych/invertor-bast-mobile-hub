@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
@@ -13,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,6 +29,9 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.chapay.homehub.compose.ui.DashboardViewModel
 import com.chapay.homehub.compose.ui.components.LandscapeInPortrait
+import com.chapay.homehub.compose.data.MainTab
+import com.chapay.homehub.compose.ui.screens.CameraFullscreenScreen
+import com.chapay.homehub.compose.ui.screens.CamerasScreen
 import com.chapay.homehub.compose.ui.screens.DashboardScreen
 import com.chapay.homehub.compose.ui.screens.DeviceControlScreen
 import com.chapay.homehub.compose.ui.screens.EnergyChartScreen
@@ -34,6 +39,7 @@ import com.chapay.homehub.compose.ui.screens.InverterChargerPriorityScreen
 import com.chapay.homehub.compose.ui.screens.InverterOutputPriorityScreen
 import com.chapay.homehub.compose.ui.screens.JournalScreen
 import com.chapay.homehub.compose.ui.screens.NotificationSettingsScreen
+import com.chapay.homehub.compose.ui.screens.RouterScreen
 import com.chapay.homehub.compose.ui.screens.SchemeScreen
 import com.chapay.homehub.compose.ui.screens.SettingsScreen
 import com.chapay.homehub.compose.ui.screens.SirioScreen
@@ -52,16 +58,14 @@ private const val ROUTE_JOURNAL_DEVICE = "journal_device/{device}"
 private const val ROUTE_VOLTAGE_HISTORY = "voltage_history/{metric}"
 private const val ROUTE_SIRIO = "sirio"
 
-// Чотири вкладки головного екрана - сторінки одного горизонтально-гортаного
-// пейджера (без нижнього меню, перемикання - лише свайпом вліво/вправо; решта екранів
-// лишаються "штовхнутими" зверху пейджера, як і раніше). Порядок зліва направо:
-// Журнал - Схема - Дім (стартова) - Графік (разом з хронологією - один екран,
-// щоб порівнювати навантаження з тим, яке обладнання в цей час працювало).
-private const val PAGE_JOURNAL = 0
-private const val PAGE_SCHEME = 1
-private const val PAGE_DASHBOARD = 2
-private const val PAGE_ENERGY = 3
-private const val PAGE_COUNT = 4
+private const val ROUTE_CAMERA_FULL = "camera_full/{cam}"
+
+// Вкладки головного екрана - сторінки одного горизонтально-гортаного пейджера (без
+// нижнього меню: свайп або тап по крапочках). Які вкладки і в якому порядку -
+// налаштовує користувач (Налаштування -> Вкладки, див. MainTab); "Дім" є завжди і
+// стартова сторінка - саме він. "Графік" - повернутий на 90° екран, крізь який
+// горизонтальний свайп пейджера не проходить, тож типово він крайній правий; якщо
+// його поставити всередину, далі звідти - лише тапом по крапочках.
 
 @Composable
 fun AppNavHost(
@@ -96,6 +100,17 @@ fun AppNavHost(
                     onOpenJournal = { device -> navController.navigate("journal_device/$device") },
                     onOpenVoltageChart = { metric -> navController.navigate("voltage_history/$metric") },
                     onOpenSirio = { navController.navigate(ROUTE_SIRIO) },
+                    onOpenCamera = { cam -> navController.navigate("camera_full/$cam") },
+                )
+            }
+            composable(
+                ROUTE_CAMERA_FULL,
+                arguments = listOf(navArgument("cam") { type = NavType.StringType }),
+            ) { backStack ->
+                CameraFullscreenScreen(
+                    config = uiState.config,
+                    camId = backStack.arguments?.getString("cam") ?: "",
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable(ROUTE_DEVICE) { backStack ->
@@ -205,12 +220,13 @@ fun AppNavHost(
 }
 
 /**
- * Чотири головні вкладки як сторінки [HorizontalPager] замість колишнього нижнього меню:
- * гортаються свайпом ліворуч/праворуч. Графік (разом із хронологією, вбудованою в той
- * самий екран - [TimelineBody] всередині [EnergyChartScreen]) - "ландшафтний" екран
- * (широкий вміст), але сама сторінка лишається портретною: [LandscapeInPortrait] повертає
- * вміст на 90° на місці, замість реального повороту пристрою, - і саме тому свайп
- * пейджера (тепер фізично вертикальний усередині цієї вкладки) не конфліктує зі
+ * Головні вкладки як сторінки [HorizontalPager] замість нижнього меню: гортаються
+ * свайпом ліворуч/праворуч. Набір і порядок - з налаштувань ([MainTab.visible]); при
+ * їх зміні пейджер перебудовується і стає на "Дім". Графік (разом із хронологією,
+ * вбудованою в той самий екран - [TimelineBody] всередині [EnergyChartScreen]) -
+ * "ландшафтний" екран, але сама сторінка лишається портретною: [LandscapeInPortrait]
+ * повертає вміст на 90° на місці, замість реального повороту пристрою, - і саме тому
+ * свайп пейджера (тепер фізично вертикальний усередині цієї вкладки) не конфліктує зі
  * скролом/масштабом/курсором графіків (фізично горизонтальним там), див. chartGestures.
  */
 @Composable
@@ -222,74 +238,115 @@ private fun MainPager(
     onOpenJournal: (String) -> Unit,
     onOpenVoltageChart: (String) -> Unit,
     onOpenSirio: () -> Unit,
+    onOpenCamera: (String) -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val pagerState = rememberPagerState(initialPage = PAGE_DASHBOARD, pageCount = { PAGE_COUNT })
+    val tabs = MainTab.visible(uiState.config.tabOrder, uiState.config.hiddenTabs)
 
-    Box(Modifier.fillMaxSize()) {
-    HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-        when (page) {
-            PAGE_DASHBOARD -> DashboardScreen(
-                uiState = uiState,
-                onRefresh = viewModel::refreshNow,
-                onOpenSettings = onOpenSettings,
-                onTriggerGate = viewModel::triggerGate,
-                onToggleLight = viewModel::toggleGarageLight,
-                onOpenJournal = onOpenJournal,
-                onOpenVoltageChart = onOpenVoltageChart,
-                onOpenSirio = onOpenSirio,
-                viewModel = viewModel,
-            )
-            PAGE_SCHEME -> SchemeScreen(
-                uiState = uiState,
-                onNodeTap = { id ->
-                    when (id) {
-                        "pv" -> onOpenInverterSettings("output")
-                        "battery" -> onOpenInverterSettings("charger")
-                        "grid" -> onOpenDevice("grid")
-                        "load" -> onOpenDevice("load")
-                        "boiler1" -> onOpenDevice("boiler1")
-                        "boiler2" -> onOpenDevice("boiler2")
-                        "pump" -> onOpenSirio()
+    // key(tabs): інший набір/порядок вкладок - новий стан пейджера зі стартом на "Дім"
+    // (інакше поточний індекс указував би вже на іншу вкладку).
+    key(tabs) {
+        val startPage = tabs.indexOf(MainTab.DASHBOARD).coerceAtLeast(0)
+        val pagerState = rememberPagerState(initialPage = startPage, pageCount = { tabs.size })
+        val pagerScope = rememberCoroutineScope()
+
+        Box(Modifier.fillMaxSize()) {
+            HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                when (tabs[page]) {
+                    MainTab.DASHBOARD -> DashboardScreen(
+                        uiState = uiState,
+                        onRefresh = viewModel::refreshNow,
+                        onOpenSettings = onOpenSettings,
+                        onTriggerGate = viewModel::triggerGate,
+                        onToggleLight = viewModel::toggleGarageLight,
+                        onOpenJournal = onOpenJournal,
+                        onOpenVoltageChart = onOpenVoltageChart,
+                        onOpenSirio = onOpenSirio,
+                        viewModel = viewModel,
+                    )
+                    MainTab.SCHEME -> SchemeScreen(
+                        uiState = uiState,
+                        onNodeTap = { id ->
+                            when (id) {
+                                "pv" -> onOpenInverterSettings("output")
+                                "battery" -> onOpenInverterSettings("charger")
+                                "grid" -> onOpenDevice("grid")
+                                "load" -> onOpenDevice("load")
+                                "boiler1" -> onOpenDevice("boiler1")
+                                "boiler2" -> onOpenDevice("boiler2")
+                                "pump" -> onOpenSirio()
+                            }
+                        },
+                        loadInverterConfig = { viewModel.repository.fetchInverterSettings(uiState.config, full = true) },
+                        onEditInverterPriority = onOpenInverterSettings,
+                        writeInverterSetting = { cmd -> viewModel.repository.setInverterSetting(uiState.config, cmd) },
+                        loadInverterRanges = { viewModel.repository.fetchInverterChargeRanges(uiState.config) },
+                        queryInverter = { cmd -> viewModel.repository.queryInverter(uiState.config, cmd) },
+                        loadInverterFaults = { viewModel.repository.fetchInverterFaults(uiState.config) },
+                        clearInverterFaults = { viewModel.repository.clearInverterFaults(uiState.config) },
+                    )
+                    MainTab.JOURNAL -> JournalScreen(config = uiState.config, repository = viewModel.repository)
+                    MainTab.ENERGY -> {
+                        val inv = uiState.status.inverter
+                        LandscapeInPortrait {
+                            EnergyChartScreen(
+                                config = uiState.config,
+                                repository = viewModel.repository,
+                                status = uiState.status,
+                                liveTotals = inv?.let { Triple(it.dailyPv, it.dailyHome, it.dailyGrid) },
+                            )
+                        }
                     }
-                },
-            )
-            PAGE_JOURNAL -> JournalScreen(config = uiState.config, repository = viewModel.repository)
-            PAGE_ENERGY -> {
-                val inv = uiState.status.inverter
-                LandscapeInPortrait {
-                    EnergyChartScreen(
+                    MainTab.ROUTER -> RouterScreen(config = uiState.config)
+                    MainTab.CAMERAS -> CamerasScreen(
                         config = uiState.config,
-                        repository = viewModel.repository,
-                        status = uiState.status,
-                        liveTotals = inv?.let { Triple(it.dailyPv, it.dailyHome, it.dailyGrid) },
+                        onOpenFullscreen = onOpenCamera,
+                        onOpenSettings = onOpenSettings,
                     )
                 }
             }
+            // Крапочки - яка вкладка зараз. КРІМ свайпу їх можна ТАПНУТИ, щоб перейти
+            // на вкладку: це єдиний надійний спосіб піти з "Графіка" - той повернутий
+            // на 90° екран з'їдає горизонтальні свайпи пейджера (його власний чарт
+            // перехоплює горизонтальний жест), тож свайпом звідти не вийти.
+            if (tabs.size > 1) {
+                PageIndicatorDots(
+                    pageCount = tabs.size,
+                    currentPage = pagerState.currentPage,
+                    onSelectPage = { pagerScope.launch { pagerState.animateScrollToPage(it) } },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
+                )
+            }
         }
-    }
-        // Крапочки - яка з 4 вкладок зараз (гортання - лише свайпом, без підписів);
-        // лишаються в природній (не повернутій) орієнтації навіть на "ландшафтній"
-        // вкладці графіка, бо вони - поза LandscapeInPortrait.
-        PageIndicatorDots(
-            pageCount = PAGE_COUNT,
-            currentPage = pagerState.currentPage,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
-        )
     }
 }
 
 @Composable
-private fun PageIndicatorDots(pageCount: Int, currentPage: Int, modifier: Modifier = Modifier) {
-    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun PageIndicatorDots(
+    pageCount: Int,
+    currentPage: Int,
+    onSelectPage: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
         repeat(pageCount) { i ->
             val active = i == currentPage
+            // Велика невидима зона дотику (щоб було легко влучити), а всередині -
+            // сама крапка.
             Box(
                 Modifier
-                    .size(if (active) 7.dp else 5.dp)
                     .clip(CircleShape)
-                    .background(if (active) Color.White.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.35f)),
-            )
+                    .clickable { onSelectPage(i) }
+                    .padding(8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(if (active) 8.dp else 6.dp)
+                        .clip(CircleShape)
+                        .background(if (active) Color.White.copy(alpha = 0.95f) else Color.White.copy(alpha = 0.4f)),
+                )
+            }
         }
     }
 }

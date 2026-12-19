@@ -5,7 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -63,9 +66,17 @@ object OtaFlasher {
             val fileMd5 = md5Hex(firmwareBytes)
             onProgress("Прошивка: $assetFileName (${contentSize / 1024} КБ, md5=$fileMd5)")
 
-            serverSocket = ServerSocket(0)
+            // ВАЖЛИВО: прив'язуємось саме до локальної адреси в підмережі модуля
+            // (напр. Wi-Fi 192.168.1.x), щоб запрошення вийшло з неї, а не з
+            // ZeroTier/VPN-адреси. Інакше модуль спробує під'єднатись назад на
+            // ZT-адресу телефона, якої з його LAN не видно - і заливка повисне.
+            val localAddr = pickLocalAddressFor(espIp)
+            if (localAddr != null) onProgress("Локальна адреса для заливки: ${localAddr.hostAddress}")
+            else onProgress("УВАГА: не знайшов Wi-Fi-адресу в мережі $espIp - вимкни ZeroTier на телефоні, якщо заливка не піде")
+
+            serverSocket = if (localAddr != null) ServerSocket(0, 50, localAddr) else ServerSocket(0)
             val localPort = serverSocket.localPort
-            onProgress("Слухаю TCP на порту $localPort")
+            onProgress("Слухаю TCP на ${localAddr?.hostAddress ?: "0.0.0.0"}:$localPort")
 
             val inviteMessage = "$CMD_FLASH $localPort $contentSize $fileMd5\n"
 
@@ -74,12 +85,12 @@ object OtaFlasher {
             var tries = 0
             while (tries < INVITE_MAX_TRIES && inviteResponse == null) {
                 tries++
-                inviteResponse = sendUdpAndReceive(espIp, ESP_OTA_PORT, inviteMessage, INVITE_TIMEOUT_MS)
+                inviteResponse = sendUdpAndReceive(espIp, ESP_OTA_PORT, inviteMessage, INVITE_TIMEOUT_MS, localAddr)
                 if (inviteResponse == null) onProgress("...спроба $tries/$INVITE_MAX_TRIES без відповіді")
             }
             if (inviteResponse == null) {
                 return@withContext OtaResult.Failure(
-                    "Пристрій не відповідає на запрошення. Перевір IP-адресу та що телефон у мережі 192.168.1.x.",
+                    "Пристрій не відповідає на запрошення. Перевір IP-адресу та що телефон у мережі 10.27.72.x.",
                 )
             }
 
@@ -95,7 +106,7 @@ object OtaFlasher {
                     val resultHash = md5Hex("$passMd5:$nonce:$cnonce".toByteArray(Charsets.UTF_8))
                     val authMessage = "$CMD_AUTH $cnonce $resultHash\n"
 
-                    val authResponse = sendUdpAndReceive(espIp, ESP_OTA_PORT, authMessage, AUTH_TIMEOUT_MS)
+                    val authResponse = sendUdpAndReceive(espIp, ESP_OTA_PORT, authMessage, AUTH_TIMEOUT_MS, localAddr)
                     if (authResponse != "OK") {
                         return@withContext OtaResult.Failure(
                             "Автентифікація не пройшла (невірний пароль?): ${authResponse ?: "немає відповіді"}",
@@ -172,8 +183,9 @@ object OtaFlasher {
         }
     }
 
-    private fun sendUdpAndReceive(host: String, port: Int, message: String, timeoutMs: Int): String? {
-        DatagramSocket().use { socket ->
+    private fun sendUdpAndReceive(host: String, port: Int, message: String, timeoutMs: Int, localAddr: InetAddress? = null): String? {
+        val socket = if (localAddr != null) DatagramSocket(InetSocketAddress(localAddr, 0)) else DatagramSocket()
+        socket.use {
             socket.soTimeout = timeoutMs
             val address = InetAddress.getByName(host)
             val sendData = message.toByteArray(Charsets.UTF_8)
@@ -187,6 +199,24 @@ object OtaFlasher {
                 null
             }
         }
+    }
+
+    // Знаходить локальну IPv4-адресу телефона в тій самій /24-підмережі, що й
+    // модуль (напр. Wi-Fi 192.168.1.x для модуля 10.27.72.2). Повертає null,
+    // якщо такої немає (тоді варто вимкнути ZeroTier/VPN на телефоні).
+    private fun pickLocalAddressFor(targetIp: String): InetAddress? {
+        val target = runCatching { InetAddress.getByName(targetIp).address }.getOrNull() ?: return null
+        if (target.size != 4) return null
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { a ->
+                    val b = a.address
+                    b[0] == target[0] && b[1] == target[1] && b[2] == target[2]
+                }
+        }.getOrNull()
     }
 
     private fun md5Hex(bytes: ByteArray): String {

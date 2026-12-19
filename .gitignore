@@ -16,3 +16,6 @@ windows/*.pyc
 windows/edge-profile/
 windows/data/*
 !windows/data/.gitkeep
+
+# Зібрані прошивки модулів для OtaFlasher: містять паролі Wi-Fi/OTA/веб - не в git
+android/otaflasher/src/main/assets/*.bin

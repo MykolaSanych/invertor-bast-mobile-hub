@@ -41,11 +41,11 @@ MODULE_LOAD = "load_controller"
 MODULE_GARAGE = "garage"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "inverterBaseUrl": "http://192.168.1.2",
+    "inverterBaseUrl": "http://10.27.72.2",
     "inverterPassword": DEFAULT_WEB_PASSWORD,
-    "loadControllerBaseUrl": "http://192.168.1.3",
+    "loadControllerBaseUrl": "http://10.27.72.3",
     "loadControllerPassword": DEFAULT_WEB_PASSWORD,
-    "garageBaseUrl": "http://192.168.1.4",
+    "garageBaseUrl": "http://10.27.72.4",
     "garagePassword": DEFAULT_WEB_PASSWORD,
     "pollIntervalSec": 5,
     "inverterEnabled": True,
@@ -327,7 +327,6 @@ class HubBackend:
         status = {
             "schemaVersion": 2,
             "updatedAtMs": updated_at,
-            "fromMulticast": False,
             "capabilities": {},
             "inverter": inverter,
             "loadController": load_controller,

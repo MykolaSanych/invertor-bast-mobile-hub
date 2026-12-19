@@ -75,6 +75,32 @@ data class InverterStatus(
     val bmeExtTemp: Double?,
     val bmeExtHum: Double?,
     val bmeExtPress: Double?,
+    // Повний, нерозібраний знімок /api/status - ключ->рядкове значення, у
+    // порядку, в якому прошивка їх віддає (вкладені об'єкти, напр. load_logic,
+    // розгорнуті як "load_logic.pv_threshold_w") - для таблиці повних даних
+    // на "Схемі", без потреби додавати типізоване поле під кожен debug-параметр.
+    val raw: List<Pair<String, String>> = emptyList(),
+    // Сира відповідь QPIGS від інвертора (поле прошивки inverter_raw) - для
+    // таблиці "усі поля напряму від інвертора". "" якщо прошивка старіша.
+    val qpigsRaw: String = "",
+    // Режим з QPIGS (GRID/BATTERY/LINE/UNKNOWN) - поле inverter_mode.
+    val invMode: String = "",
+    // Оцінка модулем живості зв'язку інвертор↔BMS (поле bms_link); null - стара прошивка.
+    val bmsLink: BmsLinkInfo? = null,
+) : java.io.Serializable
+
+/**
+ * Індикатор зв'язку інвертор↔BMS. Інвертор VM II не віддає ні даних BMS, ні її стану, тож
+ * модуль оцінює непрямо (див. bmsLinkSample у прошивці). state: ok | no_data | blocked | off | unknown.
+ * *Ago - скільки секунд тому була відповідна ознака (null - не було).
+ */
+data class BmsLinkInfo(
+    val state: String,
+    val batType: Int?,
+    val socVoltAgo: Long?,
+    val socBmsAgo: Long?,
+    val flowAgo: Long?,
+    val blockedSec: Long?,
 ) : java.io.Serializable
 
 data class LoadControllerStatus(
@@ -173,7 +199,6 @@ data class UnifiedStatus(
     val loadController: LoadControllerStatus? = null,
     val garage: GarageStatus? = null,
     val updatedAtMs: Long = System.currentTimeMillis(),
-    val fromMulticast: Boolean = false,
 ) : java.io.Serializable
 
 /**
@@ -188,9 +213,23 @@ data class InverterSettings(
     // Авто-перемикання SBU/сонце (п.2 переробки).
     val outputPriorityAuto: Boolean = false,
     val outputPriorityAutoEtaSec: Int? = null,
+    // Сирі відповіді інвертора для екрана "всі налаштування": QPIRI ("qpiri" без CRC, або
+    // старе "raw" з CRC) і QFLAG ("qflag", лише за ?full=1 і з новішою прошивкою). null -
+    // прошивка поле не віддала (стара), "" - віддала порожнім (інвертор не відповів на QFLAG).
+    val qpiriRaw: String = "",
+    val qflagRaw: String? = null,
 )
 
-data class InverterSetResult(val ok: Boolean, val settings: InverterSettings?, val error: String?)
+data class InverterSetResult(
+    val ok: Boolean,
+    val settings: InverterSettings?,
+    val error: String?,
+    // Відповіді не дочекались (тайм-аут) - команда МОГЛА застосуватись; треба перечитати й звірити.
+    val unconfirmed: Boolean = false,
+)
+
+/** Допустимі значення струмів заряду від самого інвертора (порожньо - інвертор не віддав). */
+data class InverterChargeRanges(val charge: List<Int>, val acCharge: List<Int>)
 
 /**
  * Одна точка 24-годинної історії напруг (мережа/сонце/АКБ) - з денних файлів

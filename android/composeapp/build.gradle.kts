@@ -1,6 +1,13 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// Секрети - лише з local.properties (у .gitignore), не з коду: репозиторій публічний.
+val localProps = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -13,6 +20,8 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        val mqttPw = (localProps.getProperty("homehub.mqttPassword") ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "DEFAULT_MQTT_PASSWORD", "\"$mqttPw\"")
     }
 
     buildTypes {
@@ -36,6 +45,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {
@@ -51,6 +61,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.json:json:20240303")
+    // Вкладка "Роутер" v3 - REST API RouterOS через OkHttp (SSH/JSch більше не потрібен).
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     // Потрібно лише для базового XML-стилю Theme.Material3.DayNight.NoActionBar
     // (стартова тема Activity до першого setContent) - сам UI повністю Compose.
@@ -70,4 +81,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.navigation:navigation-compose:2.8.4")
+
+    // Вкладка "Камери": живе RTSP-відео з камер Imou/Dahua (H.264/H.265, AAC/G.711).
+    val media3 = "1.4.1"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-rtsp:$media3")
 }

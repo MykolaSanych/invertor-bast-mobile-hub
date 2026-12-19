@@ -62,7 +62,7 @@ private val OUTPUT_OPTIONS = listOf(
     PriorityOption(2, "Сонце + акумулятор (SBU)", "сонце → акумулятор → мережа"),
 )
 private val CHARGER_OPTIONS = listOf(
-    PriorityOption(0, "Спочатку мережа", "заряд від мережі, сонце - додатково"),
+    PriorityOption(0, "Спочатку мережа", "у меню VM II немає - інвертор може відхилити (NAK)"),
     PriorityOption(1, "Спочатку сонце", "від сонця, мережа - лише за нестачі"),
     PriorityOption(2, "Сонце + мережа", "обидва джерела одночасно"),
     PriorityOption(3, "Лише сонце", "мережа акумулятор не заряджає"),

@@ -76,6 +76,7 @@ import com.chapay.homehub.compose.data.AppConfig
 import com.chapay.homehub.compose.data.SirioCatalog
 import com.chapay.homehub.compose.data.SirioEventLogStore
 import com.chapay.homehub.compose.data.SirioLogEvent
+import com.chapay.homehub.compose.data.PumpDay
 import com.chapay.homehub.compose.data.SirioPumpConfig
 import com.chapay.homehub.compose.data.SirioStatus
 import com.chapay.homehub.compose.data.StatusRepository
@@ -131,7 +132,16 @@ fun SirioScreen(
     var pumpLoading by remember { mutableStateOf(false) }
     var pumpSaveMsg by remember { mutableStateOf<String?>(null) }
     var logEvents by remember { mutableStateOf<List<SirioLogEvent>>(emptyList()) }
+    var pumpDay by remember { mutableStateOf<PumpDay?>(null) }
     val scope = rememberCoroutineScope()
+
+    // Підсумок доби із сервера (час роботи/пуски/енергія/аварії) - раз на 30 с.
+    LaunchedEffect(config) {
+        while (true) {
+            runCatching { repository.fetchPumpDay(config) }.getOrNull()?.let { pumpDay = it }
+            delay(30_000L)
+        }
+    }
 
     LaunchedEffect(config) {
         while (true) {
@@ -264,6 +274,7 @@ fun SirioScreen(
                     when (tab) {
                         0 -> SirioPanelTab(
                             status = s,
+                            pumpDay = pumpDay,
                             errorText = errorText,
                             busy = busy,
                             onToggleRun = {
@@ -286,7 +297,8 @@ fun SirioScreen(
                             pump = pump,
                             loading = pumpLoading,
                             saveMsg = pumpSaveMsg,
-                            estimatedFlow = estimateSirioFlowLpm(pump, s.pressBar, s.freqHz.toDouble()),
+                            estimatedFlow = s.flowLpm ?: estimateSirioFlowLpm(pump, s.pressBar, s.freqHz.toDouble()),
+                            flowFromModule = s.flowLpm != null,
                             onSave = { updated ->
                                 scope.launch {
                                     pumpSaveMsg = null
@@ -402,6 +414,7 @@ private fun StickyMetric(icon: ImageVector, value: String, label: String) {
 @Composable
 private fun SirioPanelTab(
     status: SirioStatus,
+    pumpDay: PumpDay?,
     errorText: String?,
     busy: Boolean,
     onToggleRun: () -> Unit,
@@ -427,6 +440,10 @@ private fun SirioPanelTab(
             item { Text(errorText, color = StatusAlert, style = MaterialTheme.typography.labelSmall) }
         }
         item { StatTileGrid(status) }
+        if (pumpDay != null) {
+            item { SectionHeader("Сьогодні (сервер)") }
+            item { PumpDayCard(pumpDay, status.flowLpm) }
+        }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -608,6 +625,53 @@ private fun StatTileGrid(status: SirioStatus) {
 }
 
 @Composable
+private fun PumpDayCard(d: PumpDay, flowNow: Double?) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (d.waterL != null || flowNow != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                d.waterL?.let { l ->
+                    StatTile(Icons.Filled.WaterDrop, "Вода за добу",
+                        if (l >= 1000.0) "%.2f м³".format(l / 1000.0) else "%.0f л".format(l), Modifier.weight(1f))
+                }
+                flowNow?.let { f ->
+                    StatTile(Icons.Filled.Speed, "Витрата зараз", "%.1f л/хв".format(f), Modifier.weight(1f))
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val h = d.runSec / 3600
+            val m = (d.runSec % 3600) / 60
+            StatTile(Icons.Filled.Timelapse, "Час роботи", if (h > 0) "$h г $m хв" else "$m хв", Modifier.weight(1f))
+            StatTile(Icons.Filled.Replay, "Пусків", "${d.starts}", Modifier.weight(1f))
+            StatTile(Icons.Filled.Power, "Спожито*", "%.2f кВт·г".format(d.energyWh / 1000.0), Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatTile(Icons.Filled.Bolt, "Струм серед.", "%.1f А".format(d.ampAvg), Modifier.weight(1f))
+            StatTile(Icons.Filled.Bolt, "Струм макс.", "%.1f А".format(d.ampMax), Modifier.weight(1f))
+            StatTile(Icons.Filled.Info, "Аварій", "${d.alarms.sumOf { it.count }}", Modifier.weight(1f))
+        }
+        if (d.alarms.isNotEmpty()) {
+            Card(colors = CardDefaults.cardColors(containerColor = SurfaceContainer)) {
+                Column(Modifier.padding(12.dp)) {
+                    d.alarms.forEach { a ->
+                        Text(
+                            "${a.time}  E${a.code} — ${a.name}" + if (a.count > 1) " ×${a.count}" else "",
+                            color = StatusAlert,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        }
+        Text(
+            "* оцінка: ${d.voltUsed.toInt()} В × струм частотника",
+            color = TextMuted,
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+@Composable
 private fun StatTile(icon: ImageVector, label: String, value: String, modifier: Modifier = Modifier) {
     Card(colors = CardDefaults.cardColors(containerColor = SurfaceContainer), modifier = modifier) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -671,6 +735,7 @@ private fun SirioPumpTab(
     loading: Boolean,
     saveMsg: String?,
     estimatedFlow: Double?,
+    flowFromModule: Boolean,
     onSave: (SirioPumpConfig) -> Unit,
 ) {
     if (loading && pump == null) {
@@ -693,9 +758,9 @@ private fun SirioPumpTab(
         item {
             Card(colors = CardDefaults.cardColors(containerColor = SurfaceContainer)) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("Оцінка поточної витрати", style = MaterialTheme.typography.titleSmall, color = TextMuted)
+                    Text(if (flowFromModule) "Поточна витрата (рахує модуль)" else "Оцінка поточної витрати", style = MaterialTheme.typography.titleSmall, color = TextMuted)
                     Text(
-                        estimatedFlow?.let { "%.1f л/хв".format(it) } ?: "недоступно (прошивка Sirio ще не віддає press/freq)",
+                        estimatedFlow?.let { "%.1f л/хв".format(it) } ?: "недоступно (немає кривої насоса або даних тиску)",
                         style = MaterialTheme.typography.headlineSmall,
                         color = if (estimatedFlow != null) TextPrimary else TextMuted,
                     )

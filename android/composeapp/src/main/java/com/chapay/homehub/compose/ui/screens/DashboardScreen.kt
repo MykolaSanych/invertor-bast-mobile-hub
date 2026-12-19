@@ -546,7 +546,7 @@ fun DashboardScreen(
  * верхні кути) - для меню пристроїв/інвертора: діалог поверх "Дому", не новий
  * повноекранний екран. Дотик по підкладці - закрити. */
 @Composable
-private fun ModalSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+internal fun ModalSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
