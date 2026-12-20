@@ -45,6 +45,29 @@ data class AppConfig(
     val notifyLogicUnstable: Boolean = true,
     val notifySirioError: Boolean = true,
     val notifySirioMotor: Boolean = true,
+    // Частотник Sirio: окремі галочки подій + вимкнені коди аварій (E-коди,
+    // яких не сповіщати; новий код за замовчуванням сповіщається).
+    val notifySirioMotorStop: Boolean = true,
+    val notifySirioRecover: Boolean = true,
+    val notifySirioMode: Boolean = true,
+    val notifySirioLink: Boolean = true,
+    val sirioMutedErrors: Set<Int> = emptySet(),
+    // Як подавати сповіщення: sound | voice | both | silent (див. AlertMode).
+    val alertMode: String = "voice",
+    // Голос: polina | ostap (нейронні записи фраз) | system (рушій TTS телефона).
+    val voiceName: String = "polina",
+    // Голос системного TTS (Voice.name); порожньо - найкращий український.
+    val systemVoice: String = "",
+    val voiceRate: Float = 1.0f,
+    val voiceVolume: Float = 1.0f,
+    // На якій гучності телефона звучить голос: alarm (будильник - зазвичай
+    // найгучніша) | notification | media; і програмне підсилення, дБ (0..12).
+    val voiceStream: String = "alarm",
+    val voiceBoostDb: Int = 6,
+    // Нічна тиша: у ці години некритичні події без звуку й голосу.
+    val quietNight: Boolean = false,
+    val quietFromHour: Int = 22,
+    val quietToHour: Int = 7,
     val interfaceMode: String = "pro",
     // Фоновий сервіс (опитування + сповіщення), коли застосунок закритий.
     val backgroundServiceEnabled: Boolean = true,
@@ -81,6 +104,17 @@ data class AppConfig(
     val cameraGo2rtcBase: String = "",
 )
 
+/** Як подавати сповіщення: звук каналу, голос, обидва або беззвучно. */
+object AlertMode {
+    const val SOUND = "sound"
+    const val VOICE = "voice"
+    const val BOTH = "both"
+    const val SILENT = "silent"
+    fun normalize(v: String?): String = if (v in setOf(SOUND, VOICE, BOTH, SILENT)) v!! else VOICE
+    fun speaks(v: String) = v == VOICE || v == BOTH
+    fun rings(v: String) = v == SOUND || v == BOTH
+}
+
 object AppConfigStorage {
     private const val PREFS = "home_hub_compose_prefs"
     private const val K_INV_URL = "inv_url"
@@ -115,6 +149,21 @@ object AppConfigStorage {
     private const val K_N_LOGIC_UNSTABLE = "n_logic_unstable"
     private const val K_N_SIRIO_ERROR = "n_sirio_error"
     private const val K_N_SIRIO_MOTOR = "n_sirio_motor"
+    private const val K_N_SIRIO_MOTOR_STOP = "n_sirio_motor_stop"
+    private const val K_N_SIRIO_RECOVER = "n_sirio_recover"
+    private const val K_N_SIRIO_MODE = "n_sirio_mode"
+    private const val K_N_SIRIO_LINK = "n_sirio_link"
+    private const val K_SIRIO_MUTED_ERRORS = "sirio_muted_errors"
+    private const val K_ALERT_MODE = "alert_mode"
+    private const val K_VOICE_NAME = "voice_name"
+    private const val K_SYSTEM_VOICE = "system_voice"
+    private const val K_VOICE_RATE = "voice_rate"
+    private const val K_VOICE_VOLUME = "voice_volume"
+    private const val K_VOICE_STREAM = "voice_stream"
+    private const val K_VOICE_BOOST = "voice_boost_db"
+    private const val K_QUIET_NIGHT = "quiet_night"
+    private const val K_QUIET_FROM = "quiet_from"
+    private const val K_QUIET_TO = "quiet_to"
     private const val K_INTERFACE_MODE = "ui_mode"
     private const val K_BG_SERVICE_ENABLED = "bg_service_enabled"
     private const val K_ROUTER_ENABLED = "router_enabled"
@@ -202,6 +251,24 @@ object AppConfigStorage {
             notifyLogicUnstable = p.getBoolean(K_N_LOGIC_UNSTABLE, true),
             notifySirioError = p.getBoolean(K_N_SIRIO_ERROR, true),
             notifySirioMotor = p.getBoolean(K_N_SIRIO_MOTOR, true),
+            // Раніше один перемикач «Запуск/зупинка» і «Аварія» (вона ж зв'язок) -
+            // нові галочки до першого збереження успадковують старі значення.
+            notifySirioMotorStop = p.getBoolean(K_N_SIRIO_MOTOR_STOP, p.getBoolean(K_N_SIRIO_MOTOR, true)),
+            notifySirioRecover = p.getBoolean(K_N_SIRIO_RECOVER, p.getBoolean(K_N_SIRIO_ERROR, true)),
+            notifySirioMode = p.getBoolean(K_N_SIRIO_MODE, true),
+            notifySirioLink = p.getBoolean(K_N_SIRIO_LINK, p.getBoolean(K_N_SIRIO_ERROR, true)),
+            sirioMutedErrors = (p.getString(K_SIRIO_MUTED_ERRORS, "") ?: "").split(',')
+                .mapNotNull { it.trim().toIntOrNull() }.toSet(),
+            alertMode = AlertMode.normalize(p.getString(K_ALERT_MODE, AlertMode.VOICE)),
+            voiceName = (p.getString(K_VOICE_NAME, "polina") ?: "polina").let { if (it in setOf("polina", "ostap", "system")) it else "polina" },
+            systemVoice = p.getString(K_SYSTEM_VOICE, "") ?: "",
+            voiceRate = p.getFloat(K_VOICE_RATE, 1.0f).coerceIn(0.6f, 1.6f),
+            voiceVolume = p.getFloat(K_VOICE_VOLUME, 1.0f).coerceIn(0.1f, 1.0f),
+            voiceStream = (p.getString(K_VOICE_STREAM, "alarm") ?: "alarm").let { if (it in setOf("alarm", "notification", "media")) it else "alarm" },
+            voiceBoostDb = p.getInt(K_VOICE_BOOST, 6).coerceIn(0, 12),
+            quietNight = p.getBoolean(K_QUIET_NIGHT, false),
+            quietFromHour = p.getInt(K_QUIET_FROM, 22).coerceIn(0, 23),
+            quietToHour = p.getInt(K_QUIET_TO, 7).coerceIn(0, 23),
             interfaceMode = normalizeInterfaceMode(p.getString(K_INTERFACE_MODE, "pro")),
             backgroundServiceEnabled = p.getBoolean(K_BG_SERVICE_ENABLED, true),
             routerEnabled = p.getBoolean(K_ROUTER_ENABLED, false),
@@ -261,6 +328,21 @@ object AppConfigStorage {
             .putBoolean(K_N_LOGIC_UNSTABLE, cfg.notifyLogicUnstable)
             .putBoolean(K_N_SIRIO_ERROR, cfg.notifySirioError)
             .putBoolean(K_N_SIRIO_MOTOR, cfg.notifySirioMotor)
+            .putBoolean(K_N_SIRIO_MOTOR_STOP, cfg.notifySirioMotorStop)
+            .putBoolean(K_N_SIRIO_RECOVER, cfg.notifySirioRecover)
+            .putBoolean(K_N_SIRIO_MODE, cfg.notifySirioMode)
+            .putBoolean(K_N_SIRIO_LINK, cfg.notifySirioLink)
+            .putString(K_SIRIO_MUTED_ERRORS, cfg.sirioMutedErrors.sorted().joinToString(","))
+            .putString(K_ALERT_MODE, AlertMode.normalize(cfg.alertMode))
+            .putString(K_VOICE_NAME, cfg.voiceName)
+            .putString(K_SYSTEM_VOICE, cfg.systemVoice)
+            .putFloat(K_VOICE_RATE, cfg.voiceRate.coerceIn(0.6f, 1.6f))
+            .putFloat(K_VOICE_VOLUME, cfg.voiceVolume.coerceIn(0.1f, 1.0f))
+            .putString(K_VOICE_STREAM, cfg.voiceStream)
+            .putInt(K_VOICE_BOOST, cfg.voiceBoostDb.coerceIn(0, 12))
+            .putBoolean(K_QUIET_NIGHT, cfg.quietNight)
+            .putInt(K_QUIET_FROM, cfg.quietFromHour.coerceIn(0, 23))
+            .putInt(K_QUIET_TO, cfg.quietToHour.coerceIn(0, 23))
             .putString(K_INTERFACE_MODE, normalizeInterfaceMode(cfg.interfaceMode))
             .putBoolean(K_BG_SERVICE_ENABLED, cfg.backgroundServiceEnabled)
             .putBoolean(K_ROUTER_ENABLED, cfg.routerEnabled)

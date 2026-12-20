@@ -71,8 +71,17 @@ private const val ROUTE_CAMERA_FULL = "camera_full/{cam}"
 fun AppNavHost(
     viewModel: DashboardViewModel,
     navController: NavHostController = rememberNavController(),
+    openCamera: kotlinx.coroutines.flow.MutableStateFlow<String?>? = null,
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    // Дотик до сповіщення про рух - одразу на камеру.
+    val camToOpen = openCamera?.collectAsState()?.value
+    androidx.compose.runtime.LaunchedEffect(camToOpen) {
+        if (camToOpen != null) {
+            openCamera.value = null
+            navController.navigate("camera_full/$camToOpen") { launchSingleTop = true }
+        }
+    }
     val inverterSettingsState by viewModel.inverterSettings.collectAsState()
     val scope = rememberCoroutineScope()
 

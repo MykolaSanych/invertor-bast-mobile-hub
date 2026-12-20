@@ -4,6 +4,10 @@ import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,6 +64,9 @@ fun RtspPlayer(
     url: String,
     muted: Boolean,
     modifier: Modifier = Modifier,
+    /** Поворот картинки 0/90/180/270 (камера змонтована боком/догори дриґом). */
+    rotation: Int = 0,
+    mirror: Boolean = false,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -139,12 +146,30 @@ fun RtspPlayer(
                 }
             }
 
-            AndroidView(
-                factory = { ctx -> TextureView(ctx) },
-                update = { tv -> player.setVideoTextureView(tv) },
-                onRelease = { tv -> player.clearVideoTextureView(tv) },
-                modifier = Modifier.aspectRatio(aspect.coerceIn(0.3f, 4f)),
-            )
+            // Вписуємо в бокс уже ПОВЕРНУТУ картинку: для 90/270 сторони міняються місцями,
+            // тож TextureView має розмір (h × w) і обертається на місці.
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val rot = ((rotation % 360) + 360) % 360
+                val swapped = rot == 90 || rot == 270
+                val a = aspect.coerceIn(0.3f, 4f)
+                val shown = if (swapped) 1f / a else a
+                var w = maxWidth
+                var h = w / shown
+                if (maxHeight != Dp.Infinity && h > maxHeight) { h = maxHeight; w = h * shown }
+                val vw = if (swapped) h else w
+                val vh = if (swapped) w else h
+                AndroidView(
+                    factory = { ctx -> TextureView(ctx) },
+                    update = { tv -> player.setVideoTextureView(tv) },
+                    onRelease = { tv -> player.clearVideoTextureView(tv) },
+                    modifier = Modifier
+                        .requiredSize(vw, vh)
+                        .graphicsLayer {
+                            rotationZ = rot.toFloat()
+                            scaleX = if (mirror) -1f else 1f
+                        },
+                )
+            }
         }
 
         val err = error

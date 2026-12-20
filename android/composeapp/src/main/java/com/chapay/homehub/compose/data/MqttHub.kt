@@ -67,6 +67,11 @@ object MqttHub {
     /** Останні події камер, найновіші першими (лише поки застосунок підключений). */
     val cameraEvents: StateFlow<List<CameraEvent>> = _cameraEvents
 
+    /** Слухачі нових подій камер (фоновий сервіс: сповіщення про рух, автозапис). */
+    private val eventListeners = java.util.concurrent.CopyOnWriteArrayList<(CameraEvent) -> Unit>()
+    fun addEventListener(l: (CameraEvent) -> Unit) { eventListeners.addIfAbsent(l) }
+    fun removeEventListener(l: (CameraEvent) -> Unit) { eventListeners.remove(l) }
+
     private fun publishCamera(dev: String) {
         val (at, json) = camJson[dev] ?: (0L to null)
         val st = CameraCatalog.parseState(dev, json, online[dev], at)
@@ -175,6 +180,7 @@ object MqttHub {
                 // Start і Stop однієї тривоги - одна подія в списку (Stop не дублюємо).
                 if (ev.action != "stop") {
                     _cameraEvents.value = (listOf(ev) + _cameraEvents.value).take(CAMERA_EVENTS_KEEP)
+                    eventListeners.forEach { runCatching { it(ev) } }
                 }
             }
             "ack" -> runCatching { JSONObject(text) }.getOrNull()?.let { ack ->

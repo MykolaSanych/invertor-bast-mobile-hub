@@ -1,6 +1,7 @@
 package com.chapay.homehub.compose
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -18,7 +19,18 @@ import com.chapay.homehub.compose.ui.theme.HomeHubComposeTheme
 import com.chapay.homehub.compose.ui.theme.Surface as SurfaceColor
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /** Сповіщення про рух: відкрити цю камеру на весь екран. */
+        const val EXTRA_OPEN_CAMERA = "open_camera"
+    }
+
     private val viewModel: DashboardViewModel by viewModels()
+    private val openCamera = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(EXTRA_OPEN_CAMERA)?.let { openCamera.value = it }
+    }
 
     // Android 13+ - без цього дозволу сповіщення фонового сервісу просто не
     // показуються (сам сервіс при цьому працює нормально). Відмова - не критична,
@@ -28,6 +40,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) intent?.getStringExtra(EXTRA_OPEN_CAMERA)?.let { openCamera.value = it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -36,7 +49,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             HomeHubComposeTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = SurfaceColor) {
-                    AppNavHost(viewModel = viewModel)
+                    AppNavHost(viewModel = viewModel, openCamera = openCamera)
                 }
             }
         }
