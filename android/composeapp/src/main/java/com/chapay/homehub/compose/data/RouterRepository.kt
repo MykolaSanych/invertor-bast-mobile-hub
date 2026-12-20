@@ -31,6 +31,7 @@ class RouterRepository(private val context: Context) {
     private var slowAtMs = 0L
     private var slowServices: List<RouterService> = emptyList()
     private var slowLogs: List<RouterLogLine> = emptyList()
+    private var slowSfp: SfpInfo? = null
     private var accessAtMs = 0L
     private var access: RouterAccessState = RouterAccessState()
 
@@ -77,6 +78,7 @@ class RouterRepository(private val context: Context) {
                 if (now - slowAtMs >= SLOW_REFRESH_MS) {
                     slowServices = fetchServices(c, cfg)
                     slowLogs = runCatching { parseLogs(c.getArray("/log")) }.getOrDefault(slowLogs)
+                    slowSfp = runCatching { fetchSfp(c) }.getOrDefault(slowSfp)
                     slowAtMs = now
                 }
                 if (now - accessAtMs >= ACCESS_REFRESH_MS) {
@@ -87,6 +89,7 @@ class RouterRepository(private val context: Context) {
 
                 val ifaceList = ifaces.await()
                 val overview = parseOverview(resource.await(), health.await(), ifaceList, addrs.await(), pppoe.await())
+                    .copy(sfp = slowSfp)
                 RouterSnapshot(
                     overview = overview,
                     clients = mergeClients(leases.await(), arp.await(), blockedMacs(blocked.await())),
@@ -330,10 +333,14 @@ class RouterRepository(private val context: Context) {
         addrs: JSONArray,
         pppoe: JSONArray,
     ): RouterOverview {
-        fun healthValue(name: String): Double? = (0 until health.length())
-            .mapNotNull { health.optJSONObject(it) }
+        val healthList = (0 until health.length()).mapNotNull { health.optJSONObject(it) }
+        fun healthValue(name: String): Double? = healthList
             .firstOrNull { it.optString("name") == name }
             ?.optString("value")?.toDoubleOrNull()
+        // Назва датчика температури залежить від моделі: temperature, cpu-temperature,
+        // board-temperature1 (hEX S) - беремо cpu-, інакше будь-який *temperature*.
+        fun temperature(): Double? = healthValue("temperature") ?: healthValue("cpu-temperature")
+            ?: healthList.firstOrNull { it.optString("name").contains("temperature") }?.optString("value")?.toDoubleOrNull()
 
         val addrList = (0 until addrs.length()).mapNotNull { addrs.optJSONObject(it) }
         fun ipOf(iface: String) = addrList.firstOrNull { it.optString("interface") == iface && it.optString("disabled") != "true" }
@@ -377,8 +384,30 @@ class RouterRepository(private val context: Context) {
             wanDevice = wanName,
             lanDevice = lanIface,
             cpuLoadPct = res.optString("cpu-load").toIntOrNull() ?: -1,
-            temperatureC = healthValue("temperature"),
+            temperatureC = temperature(),
             voltageV = healthValue("voltage"),
+        )
+    }
+
+    /** DDM першого SFP-порту з модулем: POST /interface/ethernet/monitor once. */
+    private fun fetchSfp(c: RouterOsClient): SfpInfo? {
+        val eth = c.getArray("/interface/ethernet")
+        val name = (0 until eth.length()).mapNotNull { eth.optJSONObject(it) }
+            .map { it.optString("name") }
+            .firstOrNull { it.startsWith("sfp") } ?: return null
+        val res = c.post("/interface/ethernet/monitor", JSONObject().put("numbers", name).put("once", ""), slow = true)
+        val m = (res as? JSONArray)?.optJSONObject(0) ?: (res as? JSONObject) ?: return null
+        if (m.optString("sfp-module-present") != "true") return null
+        fun d(k: String) = m.optString(k).toDoubleOrNull()
+        return SfpInfo(
+            iface = name,
+            vendor = m.optString("sfp-vendor-name").trim(),
+            part = m.optString("sfp-vendor-part-number").trim(),
+            rxDbm = d("sfp-rx-power"),
+            txDbm = d("sfp-tx-power"),
+            tempC = d("sfp-temperature"),
+            rxLoss = m.optString("sfp-rx-loss") == "true",
+            linkOk = m.optString("status") == "link-ok",
         )
     }
 

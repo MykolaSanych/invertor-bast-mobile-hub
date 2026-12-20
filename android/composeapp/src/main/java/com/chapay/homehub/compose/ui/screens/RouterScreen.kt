@@ -18,6 +18,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.platform.LocalContext
+import com.chapay.homehub.compose.data.RouterDeviceKind
+import com.chapay.homehub.compose.data.RouterDeviceKinds
+import com.chapay.homehub.compose.data.SfpInfo
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -114,6 +121,8 @@ fun RouterScreen(
     var showSettings by remember { mutableStateOf(false) }
     var parentalMac by remember { mutableStateOf<String?>(null) }
     var showKidPicker by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var kindOverrides by remember { mutableStateOf(RouterDeviceKinds.load(context)) }
     val snap = state.snapshot
     val access = snap.access
 
@@ -168,6 +177,7 @@ fun RouterScreen(
                 )
                 else -> RouterContent(
                     vm = vm,
+                    kindOverrides = kindOverrides,
                     onOpenClient = { sheetMac = it },
                     onOpenParental = { parentalMac = it },
                     onAddKid = { showKidPicker = true },
@@ -192,6 +202,12 @@ fun RouterScreen(
                         onUnblock = { vm.unblockMac(mac) },
                         onCamera = { vm.setCamera(client, it) },
                         onParental = { sheetMac = null; parentalMac = mac },
+                        kindOverride = kindOverrides[mac],
+                        kindGuess = RouterDeviceKinds.guess(client, client.ip.isNotBlank() && client.ip in access.cloud.cameraIps, mac in access.parental),
+                        onSetKind = { k ->
+                            RouterDeviceKinds.set(context, mac, k)
+                            kindOverrides = RouterDeviceKinds.load(context)
+                        },
                     )
                 }
             }
@@ -258,6 +274,7 @@ fun RouterScreen(
 @Composable
 private fun RouterContent(
     vm: RouterViewModel,
+    kindOverrides: Map<String, RouterDeviceKind>,
     onOpenClient: (String) -> Unit,
     onOpenParental: (String) -> Unit,
     onAddKid: () -> Unit,
@@ -280,6 +297,23 @@ private fun RouterContent(
         }
     }
     var selectedDevice by remember(devices) { mutableStateOf(devices.firstOrNull()?.device ?: "") }
+
+    // Фільтр пристроїв: модулі / користувачі / камери (+ лише онлайн).
+    var kindFilter by rememberSaveable { mutableStateOf<RouterDeviceKind?>(null) }
+    var onlineOnly by rememberSaveable { mutableStateOf(false) }
+    val kinds = remember(snap.clients, access, kindOverrides) {
+        snap.clients.associate { c ->
+            c.mac to RouterDeviceKinds.kindOf(
+                c,
+                isCamera = c.ip.isNotBlank() && c.ip in access.cloud.cameraIps,
+                isKid = c.mac in access.parental,
+                overrides = kindOverrides,
+            )
+        }
+    }
+    val shownClients = snap.clients.filter { c ->
+        (kindFilter == null || kinds[c.mac] == kindFilter) && (!onlineOnly || c.online)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
@@ -345,7 +379,35 @@ private fun RouterContent(
                 modifier = Modifier.padding(top = 4.dp, start = 4.dp),
             )
         }
-        items(snap.clients, key = { it.mac }) { client ->
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = kindFilter == null,
+                    onClick = { kindFilter = null },
+                    label = { Text("Усі (${snap.clients.size})") },
+                )
+                RouterDeviceKind.values().forEach { k ->
+                    FilterChip(
+                        selected = kindFilter == k,
+                        onClick = { kindFilter = if (kindFilter == k) null else k },
+                        label = { Text("${k.title} (${kinds.count { it.value == k }})") },
+                    )
+                }
+                FilterChip(
+                    selected = onlineOnly,
+                    onClick = { onlineOnly = !onlineOnly },
+                    label = { Text("Лише онлайн") },
+                )
+            }
+        }
+        if (shownClients.isEmpty()) {
+            item { Text("Немає пристроїв за цим фільтром.", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp)) }
+        }
+        items(shownClients, key = { it.mac }) { client ->
             ClientRow(
                 client,
                 isCamera = client.ip.isNotBlank() && client.ip in access.cloud.cameraIps,
@@ -389,11 +451,12 @@ private fun OverviewCard(ov: com.chapay.homehub.compose.data.RouterOverview, onl
         if (ov.temperatureC != null || ov.voltageV != null || ov.wanProto.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                StatCell("Темп.", ov.temperatureC?.let { "%.0f°C".format(it) } ?: "—", if ((ov.temperatureC ?: 0.0) > 70) AccentLoad else TextPrimary)
+                StatCell("Темп. роутера", ov.temperatureC?.let { "%.0f°C".format(it) } ?: "—", if ((ov.temperatureC ?: 0.0) > 70) AccentLoad else TextPrimary)
                 StatCell("Живлення", ov.voltageV?.let { "%.1f В".format(it) } ?: "—", TextPrimary)
                 StatCell("WAN", ov.wanProto.ifBlank { "—" }.uppercase(), TextPrimary)
             }
         }
+        ov.sfp?.let { SfpBlock(it) }
         Spacer(Modifier.height(12.dp))
         // Смужка пам'яті.
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -411,6 +474,38 @@ private fun OverviewCard(ov: com.chapay.homehub.compose.data.RouterOverview, onl
             Spacer(Modifier.width(8.dp))
             Text("${fmtBytes(ov.memUsed)} / ${fmtBytes(ov.memTotal)}", color = TextMuted, fontSize = 10.sp)
         }
+    }
+}
+
+/** Оптика: рівень прийому/передачі та температура SFP-модуля (GPON-стік). */
+@Composable
+private fun SfpBlock(sfp: SfpInfo) {
+    Spacer(Modifier.height(12.dp))
+    Text(
+        "Оптика · " + listOf(sfp.vendor, sfp.part).filter { it.isNotBlank() }.joinToString(" ").ifBlank { sfp.iface },
+        color = TextMuted,
+        fontSize = 11.sp,
+    )
+    Spacer(Modifier.height(6.dp))
+    // GPON (клас B+): норма прийому −8…−27 дБм; ближче до −27 - запас малий.
+    val rx = sfp.rxDbm
+    val rxColor = when {
+        sfp.rxLoss || rx == null -> AccentLoad
+        rx < -27.0 || rx > -8.0 -> AccentLoad
+        rx < -25.0 -> AccentPv
+        else -> StatusGood
+    }
+    val t = sfp.tempC
+    val tColor = when {
+        t == null -> TextPrimary
+        t >= 75.0 -> AccentLoad
+        t >= 65.0 -> AccentPv
+        else -> TextPrimary
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        StatCell("Сигнал прийому", if (sfp.rxLoss) "нема" else rx?.let { "%.1f дБм".format(it) } ?: "—", rxColor)
+        StatCell("Передача", sfp.txDbm?.let { "%.1f дБм".format(it) } ?: "—", TextPrimary)
+        StatCell("Темп. модуля", t?.let { "%.0f°C".format(it) } ?: "—", tColor)
     }
 }
 
@@ -774,6 +869,9 @@ private fun RouterClientSheet(
     onUnblock: () -> Unit,
     onCamera: (Boolean) -> Unit,
     onParental: () -> Unit,
+    kindOverride: RouterDeviceKind?,
+    kindGuess: RouterDeviceKind,
+    onSetKind: (RouterDeviceKind?) -> Unit,
 ) {
     var alias by remember(client.mac) { mutableStateOf(client.alias) }
     var ip by remember(client.mac) { mutableStateOf(client.ip) }
@@ -805,6 +903,22 @@ private fun RouterClientSheet(
         if (client.rxBytesTotal >= 0) {
             Spacer(Modifier.height(2.dp))
             Text("Трафік: ↓ ${fmtBytes(client.rxBytesTotal)}  ↑ ${fmtBytes(client.txBytesTotal)}", color = TextMuted, fontSize = 12.sp)
+        }
+
+        Spacer(Modifier.height(14.dp))
+        Text("Тип пристрою (для фільтра)", color = TextMuted, fontSize = 12.sp)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FilterChip(
+                selected = kindOverride == null,
+                onClick = { onSetKind(null) },
+                label = { Text("Авто: ${kindGuess.title.lowercase()}") },
+            )
+            RouterDeviceKind.values().forEach { k ->
+                FilterChip(selected = kindOverride == k, onClick = { onSetKind(k) }, label = { Text(k.title) })
+            }
         }
 
         Spacer(Modifier.height(18.dp))

@@ -26,11 +26,25 @@ data class RouterOverview(
     val cpuLoadPct: Int = -1,
     val temperatureC: Double? = null,
     val voltageV: Double? = null,
+    // Оптичний SFP-модуль (GPON-стік) із DDM: null - модуля/даних нема.
+    val sfp: SfpInfo? = null,
 ) {
     val memUsed: Long get() = (memTotal - memAvailable).coerceAtLeast(0)
     val memUsedFraction: Float
         get() = if (memTotal > 0) (memUsed.toFloat() / memTotal.toFloat()).coerceIn(0f, 1f) else 0f
 }
+
+/** Діагностика SFP (DDM): рівні оптики в дБм, температура модуля. */
+data class SfpInfo(
+    val iface: String,
+    val vendor: String = "",
+    val part: String = "",
+    val rxDbm: Double? = null,
+    val txDbm: Double? = null,
+    val tempC: Double? = null,
+    val rxLoss: Boolean = false,
+    val linkOk: Boolean = false,
+)
 
 /** Один підключений/відомий клієнт мережі. */
 data class RouterClient(
