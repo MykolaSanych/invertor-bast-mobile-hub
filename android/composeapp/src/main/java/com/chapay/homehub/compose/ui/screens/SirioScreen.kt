@@ -76,6 +76,10 @@ import com.chapay.homehub.compose.data.AppConfig
 import com.chapay.homehub.compose.data.SirioCatalog
 import com.chapay.homehub.compose.data.SirioEventLogStore
 import com.chapay.homehub.compose.data.SirioLogEvent
+import com.chapay.homehub.compose.data.SirioLogCat
+import com.chapay.homehub.compose.data.PumpAlarmRecord
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import com.chapay.homehub.compose.data.PumpDay
 import com.chapay.homehub.compose.data.SirioPumpConfig
 import com.chapay.homehub.compose.data.SirioStatus
@@ -133,6 +137,7 @@ fun SirioScreen(
     var pumpSaveMsg by remember { mutableStateOf<String?>(null) }
     var logEvents by remember { mutableStateOf<List<SirioLogEvent>>(emptyList()) }
     var pumpDay by remember { mutableStateOf<PumpDay?>(null) }
+    var serverAlarms by remember { mutableStateOf<List<PumpAlarmRecord>?>(null) }
     val scope = rememberCoroutineScope()
 
     // Підсумок доби із сервера (час роботи/пуски/енергія/аварії) - раз на 30 с.
@@ -167,8 +172,14 @@ fun SirioScreen(
 
     LaunchedEffect(tab) {
         if (tab == 3) {
+            var n = 0
             while (tab == 3) {
                 logEvents = SirioEventLogStore.recent(context)
+                // Аварії з часом - із серверної історії (пишуться навіть коли застосунок закрито).
+                if (n % 10 == 0) {
+                    runCatching { repository.fetchPumpAlarms(config, 60) }.getOrNull()?.let { serverAlarms = it }
+                }
+                n++
                 delay(3000L)
             }
         }
@@ -280,6 +291,15 @@ fun SirioScreen(
                             onToggleRun = {
                                 scope.launch {
                                     busy = true
+                                    SirioEventLogStore.add(
+                                        context,
+                                        when {
+                                            s.errorActive -> "Команда: скинути аварію"
+                                            s.standBy -> "Команда: перевести частотник у роботу"
+                                            else -> "Команда: перевести частотник у standby"
+                                        },
+                                        cat = SirioLogCat.MODE,
+                                    )
                                     runCatching { repository.toggleSirioRun(config) }
                                     delay(400)
                                     refreshStatusSoon()
@@ -337,7 +357,7 @@ fun SirioScreen(
                             onApplyEnum = { idx, adv, raw -> applyParam(idx, adv, raw) },
                             onInfo = { idx -> infoIndex = idx },
                         )
-                        3 -> SirioLogTab(events = logEvents)
+                        3 -> SirioLogTab(events = logEvents, serverAlarms = serverAlarms)
                     }
                 }
             }
@@ -563,8 +583,9 @@ private fun SirioHeroCard(
         Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             val (label, color) = when {
                 status.errorActive -> "⚠ Аварія E${status.errorNumber}" + (SirioCatalog.ERROR_NAMES[status.errorNumber]?.let { " — $it" } ?: "") to StatusAlert
-                status.motorOn -> "● Працює" to AccentPump
-                else -> "○ Стоп" to TextMuted
+                status.standBy -> "⏸ Standby — частотник зупинено" to TextMuted
+                status.motorOn -> "● Робота — насос качає" to AccentPump
+                else -> "● Робота — чекає падіння тиску" to AccentPump
             }
             Text(label, color = color, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(14.dp))
@@ -593,14 +614,14 @@ private fun SirioHeroCard(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (status.errorActive) StatusAlert else if (status.motorOn) StatusAlert.copy(alpha = 0.85f) else AccentPump,
+                    containerColor = if (status.errorActive) StatusAlert else if (!status.standBy) StatusAlert.copy(alpha = 0.85f) else AccentPump,
                 ),
             ) {
                 Text(
                     when {
                         status.errorActive -> "⟳ Скинути аварію"
-                        status.motorOn -> "⏹ Стоп"
-                        else -> "▶ Пуск"
+                        status.standBy -> "▶ Робота"
+                        else -> "⏸ Standby"
                     },
                 )
             }
@@ -664,7 +685,11 @@ private fun PumpDayCard(d: PumpDay, flowNow: Double?) {
             }
         }
         Text(
-            "* оцінка: ${d.voltUsed.toInt()} В × струм частотника",
+            "* оцінка: ${d.voltUsed.toInt()} В (" + when (d.voltSrc) {
+                "inverter_out" -> "вихід інвертора"
+                "sirio" -> "напруга частотника"
+                else -> "номінал"
+            } + ") × струм частотника",
             color = TextMuted,
             style = MaterialTheme.typography.labelSmall,
         )
@@ -787,6 +812,12 @@ private fun SirioPumpTab(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Глибина - лише стартове значення: після кількох пусків модуль сам вираховує ефективну глибину (динамічний рівень) і використовує її для витрати.",
+                        color = TextMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
                 }
             }
         }
@@ -1014,33 +1045,111 @@ private fun AdvancedLoginRow(
 
 // ---- Вкладка "Журнал" ----
 
+private enum class LogFilter(val title: String, val cat: SirioLogCat?) {
+    ALL("Усі", null),
+    ALARM("Аварії", SirioLogCat.ALARM),
+    RUN("Пуск/стоп", SirioLogCat.RUN),
+    MODE("Режим", SirioLogCat.MODE),
+    SETTINGS("Налаштування", SirioLogCat.SETTINGS),
+    LINK("Зв'язок", SirioLogCat.LINK),
+}
+
 @Composable
-private fun SirioLogTab(events: List<SirioLogEvent>) {
-    if (events.isEmpty()) {
-        Text("Журнал порожній - події з'являться тут (пуск/стоп, аварії, зміни параметрів).", color = TextMuted, modifier = Modifier.padding(16.dp))
-        return
-    }
-    val fmt = remember { SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()) }
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        items(events) { e ->
-            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                Text(
-                    fmt.format(java.util.Date(e.tsMs)),
-                    color = TextMuted,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.width(110.dp),
-                )
-                Text(
-                    e.text,
-                    color = if (e.bad) StatusAlert else TextPrimary,
-                    style = MaterialTheme.typography.bodySmall,
+private fun SirioLogTab(events: List<SirioLogEvent>, serverAlarms: List<PumpAlarmRecord>?) {
+    var filter by remember { mutableStateOf(LogFilter.ALL) }
+    var codeFilter by remember { mutableStateOf<Int?>(null) }
+    val merged = remember(events, serverAlarms) {
+        if (serverAlarms == null) {
+            events
+        } else {
+            // Сервер - основне джерело аварій (з точним часом); локальні "Аварія E…" прибираємо, щоб не дублювати.
+            val fromServer = serverAlarms.map { a ->
+                SirioLogEvent(
+                    tsMs = a.tsSec * 1000L,
+                    text = "Аварія E${a.code} — ${a.name}" + if (a.count > 1) " ×${a.count}" else "",
+                    bad = true,
+                    cat = SirioLogCat.ALARM,
+                    code = a.code,
                 )
             }
-            HorizontalDivider(color = OutlineSubtle)
+            val local = events.filterNot { it.cat == SirioLogCat.ALARM && it.code != null }
+            (local + fromServer).sortedByDescending { it.tsMs }
+        }
+    }
+    val codes = remember(merged) { merged.mapNotNull { if (it.cat == SirioLogCat.ALARM) it.code else null }.distinct().sorted() }
+    val shown = merged.filter { e ->
+        (filter.cat == null || e.cat == filter.cat) &&
+            (filter != LogFilter.ALARM || codeFilter == null || e.code == codeFilter)
+    }
+    val fmt = remember { SimpleDateFormat("dd.MM.yy HH:mm:ss", Locale.getDefault()) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            LogFilter.values().forEach { f ->
+                val n = if (f.cat == null) merged.size else merged.count { it.cat == f.cat }
+                FilterChip(
+                    selected = filter == f,
+                    onClick = { filter = f; codeFilter = null },
+                    label = { Text("${f.title} ($n)") },
+                )
+            }
+        }
+        if (filter == LogFilter.ALARM && codes.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(selected = codeFilter == null, onClick = { codeFilter = null }, label = { Text("Усі коди") })
+                codes.forEach { c ->
+                    FilterChip(
+                        selected = codeFilter == c,
+                        onClick = { codeFilter = c },
+                        label = { Text("E$c " + (SirioCatalog.ERROR_NAMES[c] ?: "")) },
+                    )
+                }
+            }
+        }
+        if (filter == LogFilter.ALARM) {
+            Text(
+                if (serverAlarms != null) "Аварії - із серверної історії (60 днів), час фіксується навіть коли застосунок закрито."
+                else "Сервер недоступний - показано лише аварії, які бачив цей телефон.",
+                color = TextMuted,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            )
+        }
+        if (shown.isEmpty()) {
+            Text(
+                if (merged.isEmpty()) "Журнал порожній - події з'являться тут (режим, пуск/стоп, аварії, зміни параметрів)."
+                else "Немає подій за цим фільтром.",
+                color = TextMuted,
+                modifier = Modifier.padding(16.dp),
+            )
+            return@Column
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(shown) { e ->
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text(
+                        fmt.format(java.util.Date(e.tsMs)),
+                        color = TextMuted,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.width(118.dp),
+                    )
+                    Text(
+                        e.text,
+                        color = if (e.bad) StatusAlert else TextPrimary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                HorizontalDivider(color = OutlineSubtle)
+            }
         }
     }
 }

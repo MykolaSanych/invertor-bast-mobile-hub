@@ -910,7 +910,20 @@ class StatusRepository(
             voltUsed = json.optDouble("volt_used", 230.0),
             alarms = alarms,
             waterL = if (json.has("water_l") && !json.isNull("water_l")) json.optDouble("water_l") else null,
+            voltSrc = json.optString("volt_src").takeIf { it.isNotEmpty() },
         )
+    }
+
+    /** Аварії насоса з часом за останні [days] діб (сервер); null - сервер недоступний/старий. */
+    suspend fun fetchPumpAlarms(config: AppConfig, days: Int = 60): List<PumpAlarmRecord>? = withContext(Dispatchers.IO) {
+        val json = fetchServerHistoryJson(config, "sirio", "/api/pump/alarms", mapOf("days" to days.toString()))
+            ?: return@withContext null
+        val arr = json.optJSONArray("alarms") ?: return@withContext null
+        (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let { a ->
+                PumpAlarmRecord(a.optLong("ts"), a.optInt("code"), a.optString("name"), a.optInt("count", 1))
+            }
+        }
     }
 
     /** Пуск/стоп (toggle - та сама команда перемикає обидва боки, як і фізична кнопка). */

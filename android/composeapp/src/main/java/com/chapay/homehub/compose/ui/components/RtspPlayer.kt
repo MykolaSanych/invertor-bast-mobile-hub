@@ -38,6 +38,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import kotlinx.coroutines.delay
@@ -84,7 +86,9 @@ fun RtspPlayer(
     Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         if (foreground) {
             val player = remember(url, attempt) {
-                ExoPlayer.Builder(context)
+                // Запасний декодер: якщо апаратний не бере потік (напр. H.265 2880x1620 понад
+                // його рівень), Media3 спробує наступний, зокрема програмний c2.android.hevc.
+                ExoPlayer.Builder(context, DefaultRenderersFactory(context).setEnableDecoderFallback(true))
                     .setLoadControl(
                         DefaultLoadControl.Builder()
                             .setBufferDurationsMs(500, 3_000, 250, 500)
@@ -170,8 +174,19 @@ private fun describe(e: PlaybackException): String {
             e.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             "timeout" in msg || "connect" in msg -> "Немає зв'язку з камерою (порт 554). Повтор за 8 с…"
         e.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-            e.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
-            "Телефон не декодує цей потік (кодек). Спробуйте інший потік (HD/SD) або H.264 у камері"
+            e.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            e.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED -> {
+            // Деталі: який декодер і формат не пішли - для діагностики (видно в картці камери).
+            val di = generateSequence(e as Throwable) { it.cause }
+                .filterIsInstance<MediaCodecRenderer.DecoderInitializationException>().firstOrNull()
+            val detail = listOfNotNull(
+                di?.mimeType,
+                di?.codecInfo?.name,
+                e.cause?.message?.take(120),
+            ).joinToString(" · ")
+            "Телефон не декодує цей потік (${e.errorCodeName})" + (if (detail.isNotEmpty()) ": $detail" else "") +
+                ". Спробуйте SD"
+        }
         else -> "Відео: ${e.errorCodeName}" + (e.cause?.message?.let { " – $it" } ?: "")
     }
 }

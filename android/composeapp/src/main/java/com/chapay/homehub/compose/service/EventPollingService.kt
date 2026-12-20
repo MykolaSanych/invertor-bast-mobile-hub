@@ -15,6 +15,7 @@ import com.chapay.homehub.compose.data.AppConfig
 import com.chapay.homehub.compose.data.AppConfigStorage
 import com.chapay.homehub.compose.data.SirioCatalog
 import com.chapay.homehub.compose.data.SirioEventLogStore
+import com.chapay.homehub.compose.data.SirioLogCat
 import com.chapay.homehub.compose.data.SirioStatus
 import com.chapay.homehub.compose.data.StatusRepository
 import com.chapay.homehub.compose.data.UnifiedStatus
@@ -315,7 +316,8 @@ private object EventSnapshotStore {
             if (status.errorActive && (!hadError || !wasError)) {
                 val name = SirioCatalog.ERROR_NAMES[status.errorNumber] ?: "невідома"
                 val desc = SirioCatalog.ERROR_DESC[status.errorNumber]
-                SirioEventLogStore.add(context, "Аварія E${status.errorNumber} — $name", bad = true)
+                SirioEventLogStore.add(context, "Аварія E${status.errorNumber} — $name", bad = true,
+                    cat = SirioLogCat.ALARM, code = status.errorNumber.takeIf { it >= 0 })
                 if (cfg.notifySirioError) {
                     postNotification(
                         context, NOTIF_ID_SIRIO_ERROR, CHANNEL_CRITICAL,
@@ -324,7 +326,7 @@ private object EventSnapshotStore {
                     )
                 }
             } else if (!status.errorActive && hadError && wasError) {
-                SirioEventLogStore.add(context, "Аварію знято")
+                SirioEventLogStore.add(context, "Аварію знято", cat = SirioLogCat.ALARM)
                 if (cfg.notifySirioError) {
                     postNotification(context, NOTIF_ID_SIRIO_ERROR, CHANNEL_EVENTS, "Насос Sirio", "Аварію знято")
                 }
@@ -332,8 +334,12 @@ private object EventSnapshotStore {
             editor.putBoolean(K_SIRIO_ERROR, status.errorActive)
             editor.putInt(K_SIRIO_ERROR_CODE, status.errorNumber)
 
+            // Режим частотника (кнопка «Робота/Standby» на панелі чи в застосунку).
+            diffBool(p, editor, K_SIRIO_STANDBY, status.standBy)?.let { sb ->
+                SirioEventLogStore.add(context, if (sb) "Частотник у standby (зупинено)" else "Частотник у роботі", cat = SirioLogCat.MODE)
+            }
             diffBool(p, editor, K_SIRIO_MOTOR, status.motorOn)?.let { on ->
-                SirioEventLogStore.add(context, if (on) "Пуск двигуна" else "Зупинка двигуна")
+                SirioEventLogStore.add(context, if (on) "Пуск двигуна" else "Зупинка двигуна", cat = SirioLogCat.RUN)
                 if (cfg.notifySirioMotor) {
                     postNotification(
                         context, NOTIF_ID_SIRIO_MOTOR, CHANNEL_EVENTS, "Насос Sirio",
@@ -343,7 +349,7 @@ private object EventSnapshotStore {
             }
         } else {
             markOfflineIfDue(p, editor, K_SIRIO_SEEN, K_SIRIO_OFFLINE, nowMs, cfg.notifySirioError) {
-                SirioEventLogStore.add(context, "Модуль не відповідає", bad = true)
+                SirioEventLogStore.add(context, "Модуль не відповідає", bad = true, cat = SirioLogCat.LINK)
                 postNotification(context, NOTIF_ID_SIRIO_ERROR, CHANNEL_CRITICAL, "Насос Sirio", "Модуль не відповідає")
             }
         }
@@ -441,4 +447,5 @@ private object EventSnapshotStore {
     private const val K_SIRIO_ERROR = "sirio_error"
     private const val K_SIRIO_ERROR_CODE = "sirio_error_code"
     private const val K_SIRIO_MOTOR = "sirio_motor_on"
+    private const val K_SIRIO_STANDBY = "sirio_standby"
 }

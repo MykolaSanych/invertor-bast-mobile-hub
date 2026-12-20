@@ -47,7 +47,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -376,6 +378,44 @@ private fun CameraCard(
 
         // Перемикачі функцій
         val keys = cam.supported.ifEmpty { cam.features.filterValues { it != null }.keys.toList() }
+            .filter { it !in CameraCatalog.NON_TOGGLE }
+
+        // ONVIF: день/ніч і яскравість
+        if ("daynight" in cam.supported) {
+            HorizontalDivider(color = OutlineSubtle)
+            var dnWant by remember(cam.id) { mutableStateOf<String?>(null) }
+            LaunchedEffect(cam.irCut) { dnWant = null }
+            val cur = dnWant ?: when (cam.irCut?.uppercase()) {
+                "ON" -> "DAY"      // ІЧ-фільтр увімкнено = кольоровий денний режим
+                "OFF" -> "NIGHT"   // фільтр знято = нічний ч/б з ІЧ-підсвіткою
+                else -> "AUTO"
+            }
+            Text("День / ніч", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("AUTO" to "Авто", "DAY" to "День", "NIGHT" to "Ніч").forEach { (v, title) ->
+                    FilterChip(
+                        selected = cur == v,
+                        enabled = online,
+                        onClick = { dnWant = v; send("daynight", v) },
+                        label = { Text(title) },
+                    )
+                }
+            }
+        }
+        if ("brightness" in cam.supported && cam.brightness != null) {
+            var br by remember(cam.id, cam.brightness) { mutableStateOf(cam.brightness.toFloat()) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Яскравість", style = MaterialTheme.typography.bodyMedium, color = TextPrimary, modifier = Modifier.weight(1f))
+                Text("${br.toInt()}", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+            }
+            Slider(
+                value = br,
+                onValueChange = { br = it },
+                onValueChangeFinished = { send("brightness", br.toInt().toString()) },
+                valueRange = 0f..100f,
+                enabled = online,
+            )
+        }
         if (keys.isNotEmpty()) {
             HorizontalDivider(color = OutlineSubtle)
             keys.forEach { key ->
@@ -463,8 +503,10 @@ private fun CameraCard(
 
         // Поворот (PTZ) і дії
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { showPtz = !showPtz }, enabled = online, contentPadding = PaddingValues(horizontal = 12.dp)) {
-                Text(if (showPtz) "Сховати поворот" else "Поворот")
+            if (!cam.isOnvif) {  // ONVIF-камери (фіксовані bullet) без поворотної головки
+                OutlinedButton(onClick = { showPtz = !showPtz }, enabled = online, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Text(if (showPtz) "Сховати поворот" else "Поворот")
+                }
             }
             Spacer(Modifier.weight(1f))
             IconButton(onClick = { send("refresh") }, enabled = online) {
@@ -474,7 +516,7 @@ private fun CameraCard(
                 Icon(Icons.Filled.RestartAlt, contentDescription = "Перезавантажити камеру", tint = TextMuted)
             }
         }
-        if (showPtz && online) {
+        if (showPtz && online && !cam.isOnvif) {
             PtzPad(
                 onMove = { dir -> send("ptz", dir, mapOf("speed" to "4", "duration_ms" to "600")) },
                 onPreset = { n -> send("preset", n.toString()) },
@@ -623,6 +665,8 @@ private fun commandTitle(cmd: String) = when (cmd) {
     "ptz" -> "Поворот"
     "preset" -> "Пресет"
     "reboot" -> "Перезавантаження"
+    "daynight" -> "День/ніч"
+    "brightness" -> "Яскравість"
     "refresh" -> "Оновлення"
     else -> CameraCatalog.featureTitle(cmd)
 }

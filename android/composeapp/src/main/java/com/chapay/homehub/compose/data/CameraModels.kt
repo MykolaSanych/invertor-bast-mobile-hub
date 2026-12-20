@@ -39,7 +39,15 @@ data class CameraState(
     val cloudError: String?,
     /** Коли застосунок отримав цей стан. */
     val receivedAtMs: Long,
-)
+    /** ONVIF-місток: "onvif" (Dahua-місток не шле). */
+    val driver: String? = null,
+    /** ONVIF: день/ніч (IrCutFilter) AUTO|ON|OFF. */
+    val irCut: String? = null,
+    /** ONVIF: яскравість 0..100. */
+    val brightness: Int? = null,
+) {
+    val isOnvif: Boolean get() = driver == "onvif"
+}
 
 data class CameraEvent(
     val camId: String,
@@ -81,6 +89,9 @@ object CameraCatalog {
     )
 
     fun featureTitle(key: String) = FEATURE_TITLES[key] ?: key
+
+    /** Можливості ONVIF-містка, що мають власні контроли (не перемикачі ON/OFF). */
+    val NON_TOGGLE = setOf("daynight", "brightness", "motion_events", "reboot", "refresh", "snapshot", "cloud", "ptz")
     fun eventTitle(type: String) = EVENT_TITLES[type] ?: type
 
     /** Тривоги, які варто підсвічувати червоним (решта - інформаційні). */
@@ -127,6 +138,9 @@ object CameraCatalog {
             cloudUntilSec = j.optLong("cloud_until").takeIf { it > 0 },
             cloudError = j.optStringOrNull("cloud_error"),
             receivedAtMs = receivedAtMs,
+            driver = j.optStringOrNull("driver"),
+            irCut = j.optStringOrNull("ir_cut"),
+            brightness = j.optStringOrNull("brightness")?.toDoubleOrNull()?.let { Math.round(it).toInt() },
         )
     }
 

@@ -61,7 +61,12 @@ data class PumpDay(
     val alarms: List<PumpAlarm>,
     // Вода за добу, л (сервер рахує з лічильника Sirio v2.4+; старий сервер - null).
     val waterL: Double? = null,
+    /** Звідки напруга для енергії: inverter_out | sirio | nominal (старий сервер - null). */
+    val voltSrc: String? = null,
 )
+
+/** Аварія насоса з історії сервера (/m/sirio/api/pump/alarms). */
+data class PumpAlarmRecord(val tsSec: Long, val code: Int, val name: String, val count: Int)
 
 /**
  * Паспортна крива Q-H насоса (вкладка "Насос") - для наближеної оцінки
